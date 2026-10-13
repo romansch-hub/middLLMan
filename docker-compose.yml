@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: middllman
+      POSTGRES_PASSWORD: middllman
+      POSTGRES_DB: middllman
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U middllman -d middllman"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  app:
+    image: golang:1.27
+    working_dir: /app
+    volumes:
+      - .:/app
+      - gomodcache:/go/pkg/mod
+    environment:
+      MLLM_ADDR: :8080
+      MLLM_DATABASE_URL: postgres://middllman:middllman@db:5432/middllman?sslmode=disable
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    command: go run ./cmd/server
+
+volumes:
+  pgdata:
+  gomodcache:

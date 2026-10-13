@@ -1,0 +1,57 @@
+package config
+
+import (
+	"bufio"
+	"os"
+	"strings"
+)
+
+// Config holds runtime configuration loaded from the environment.
+type Config struct {
+	Addr        string
+	DatabaseURL string
+}
+
+// Load reads configuration from environment variables, falling back to
+// defaults. A .env file in the working directory is read first, best effort;
+// real environment variables always win.
+func Load() Config {
+	loadDotEnv(".env")
+	return Config{
+		Addr:        getEnv("MLLM_ADDR", ":8080"),
+		DatabaseURL: getEnv("MLLM_DATABASE_URL", "postgres://middllman:middllman@localhost:5432/middllman?sslmode=disable"),
+	}
+}
+
+func getEnv(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		return v
+	}
+	return fallback
+}
+
+// loadDotEnv loads KEY=VALUE pairs from path. A missing file is not an error.
+func loadDotEnv(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if _, exists := os.LookupEnv(key); !exists {
+			os.Setenv(key, value)
+		}
+	}
+}

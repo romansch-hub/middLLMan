@@ -1,0 +1,12 @@
+# Local environment overrides (never commit secrets).
+.env
+
+# Go build artifacts.
+/bin/
+/middllman
+*.exe
+*.test
+*.out
+
+# Editor/OS noise.
+.DS_Store
