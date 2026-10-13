@@ -3,13 +3,17 @@ package config
 import (
 	"bufio"
 	"os"
+	"strconv"
 	"strings"
 )
 
 // Config holds runtime configuration loaded from the environment.
 type Config struct {
-	Addr        string
-	DatabaseURL string
+	Addr          string
+	DatabaseURL   string
+	AdminUsername string
+	AdminPassword string
+	CookieSecure  bool
 }
 
 // Load reads configuration from environment variables, falling back to
@@ -18,8 +22,11 @@ type Config struct {
 func Load() Config {
 	loadDotEnv(".env")
 	return Config{
-		Addr:        getEnv("MLLM_ADDR", ":8080"),
-		DatabaseURL: getEnv("MLLM_DATABASE_URL", "postgres://middllman:middllman@localhost:5432/middllman?sslmode=disable"),
+		Addr:          getEnv("MLLM_ADDR", ":8080"),
+		DatabaseURL:   getEnv("MLLM_DATABASE_URL", "postgres://middllman:middllman@localhost:5432/middllman?sslmode=disable"),
+		AdminUsername: getEnv("MLLM_ADMIN_USERNAME", ""),
+		AdminPassword: getEnv("MLLM_ADMIN_PASSWORD", ""),
+		CookieSecure:  getEnvBool("MLLM_COOKIE_SECURE", false),
 	}
 }
 
@@ -28,6 +35,18 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback
+	}
+	return b
 }
 
 // loadDotEnv loads KEY=VALUE pairs from path. A missing file is not an error.

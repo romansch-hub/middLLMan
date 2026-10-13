@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/romansch-hub/middLLMan/internal/auth"
 	"github.com/romansch-hub/middLLMan/internal/config"
 	"github.com/romansch-hub/middLLMan/internal/db"
 	"github.com/romansch-hub/middLLMan/internal/migrations"
@@ -31,7 +32,11 @@ func main() {
 		log.Fatalf("migrations: %v", err)
 	}
 
-	srv := &http.Server{Addr: cfg.Addr, Handler: server.New(pool)}
+	if err := auth.BootstrapAdmin(ctx, pool, cfg.AdminUsername, cfg.AdminPassword); err != nil {
+		log.Fatalf("bootstrap admin: %v", err)
+	}
+
+	srv := &http.Server{Addr: cfg.Addr, Handler: server.New(pool, cfg)}
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()

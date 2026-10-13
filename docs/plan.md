@@ -11,15 +11,18 @@ API key and streams the response back.
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| Scope of v1 | Management UI + minimal pass-through proxy | No usage metering, rate limiting, or model routing in v1 |
+| Scope of v1 | Management UI + proxy with token metering, budgets, and QoS queueing | No rate limiting or model routing in v1; metering exists to feed budgets/QoS |
 | Backend | Go (stdlib net/http + pgx) + PostgreSQL | Single static binary (`CGO_ENABLED=0`) for self-hosting; stdlib net/http is purpose-built for proxies; fastest, most reliable iteration |
 | Frontend | React + Vite + Tailwind SPA, embedded in the Go binary via `go:embed` | Modern minimal UI; same effort regardless of backend choice |
-| Data model | Teams hold shared virtual keys; users hold personal keys; every key binds to exactly one upstream server | Supports both shared-team and individual usage |
+| Data model | Teams hold shared virtual keys; every key binds to exactly one upstream server | Personal (user-specific) keys exist in the schema but are an enterprise feature |
+| Editions | Open core: OSS (team keys, password auth) and Enterprise (Entra ID SSO, personal keys), unlocked by a signed license | One codebase, one binary; the license gates the enterprise features at runtime |
+| QoS and budgets | Token metering + per-owner budgets + fair-share priority queues (SLURM-style); optional hard cap | The differentiator: over-budget owners are deprioritized, never excluded |
 | Invitations | Link-based; user sets a password on first visit and must be logged in to retrieve the key | Stronger than link-as-secret, without a full signup flow |
 | Persistence | PostgreSQL via pgx/v5, SQL migrations embedded in the binary | Migrations ship inside the single binary — no external files needed at deploy time |
 | Admin auth | Username + password (argon2id), server-side sessions in httpOnly cookies | Simple and revocable |
 | Secrets at rest | Upstream API keys and virtual keys encrypted with AES-GCM; key from `MLLM_ENCRYPTION_KEY` env or an auto-generated key file on first run | |
 | Invite delivery | Admin copies the invite link and sends it out-of-band (Slack, email, ...) | No mail server dependency in v1 |
+| OSS license | Apache-2.0 (`LICENSE` + `NOTICE` in the repo root) | Permissive with an explicit patent grant; standard for open-core products |
 
 ### Why Go
 
@@ -63,11 +66,178 @@ browser (admin / end user)
 Proxy path: `Authorization: Bearer mllm_…` → look up virtual key → resolve
 upstream server + real API key → forward method/path/body → stream response back.
 
+## Editions and licensing
+
+Open core: one codebase, one binary. The same artifact serves both editions; a
+signed license unlocks the enterprise features at runtime.
+
+| | OSS | Enterprise |
+|---|---|---|
+| Admin auth | Username + password | Username + password (admin SSO is a possible later addition) |
+| Upstream servers, teams, team-shared virtual keys | Yes | Yes |
+| Personal (user-specific) virtual keys | No | Yes |
+| End-user login | Password set via invitation | Password via invitation **or** Entra ID SSO (OIDC) |
+| Proxy (`/v1/*` pass-through) | Yes | Yes |
+
+### License artifact
+
+- A license is a single string, delivered as a file (`MLLM_LICENSE_FILE`) or
+  directly as an env var (`MLLM_LICENSE`). The admin UI shows license status.
+- Payload (canonical JSON): `customer`, `customer_email`, `edition`
+  (`"enterprise"`), `issued_at`, `expires_at`, `features` (e.g. `["sso",
+  "personal_keys"]`).
+- The payload is signed with Ed25519. The vendor's private key never ships;
+  the binary embeds only the public key and verifies the signature on startup
+  and on every gated request (verification is microseconds).
+- Licenses are time-limited (subscription model) and renewable; a short grace
+  period (default 7 days) keeps enterprise features active after expiry while
+  the customer renews. Perpetual licenses are possible with a far-future
+  `expires_at`.
+
+### Issuing licenses
+
+A small vendor tool ships with the repo: `cmd/licensor`. The vendor generates a
+key pair once (`licensor init`), keeps the private key secret, and issues
+licenses per customer:
+
+    go run ./cmd/licensor issue \
+        --customer "Acme Corp" --email billing@acme.com \
+        --expires 2027-12-31 --key licensor.key
+
+### Enforcement
+
+- `internal/license` loads and verifies the license, exposes `Current()`
+  (edition, valid, customer, expiry, feature set), and provides a gate helper.
+- Gated API endpoints return `402 Payment Required` with a clear message;
+  gated UI controls are hidden and replaced with an "Enterprise" upsell.
+- On expiry the enterprise features lock while all OSS features keep working;
+  the admin UI and logs show a prominent warning.
+- Honest limitation: runtime gating is a trust boundary, not a hard technical
+  barrier — a determined party could patch the check out of a self-built
+  binary. If hard protection is ever required, the enterprise code moves to a
+  private repository overlaid at build time.
+
+### Entra ID / SSO (enterprise)
+
+- End users log in via OpenID Connect against Microsoft Entra ID (authorization
+  code flow with PKCE). Libraries: `coreos/go-oidc/v3` + `golang.org/x/oauth2`.
+- Config (enterprise-gated admin UI, or `MLLM_OIDC_*` env): tenant ID, client
+  ID, client secret; single tenant in v1.
+- On callback the ID token is validated (issuer, audience, JWKS signature,
+  expiry). The user is JIT-provisioned from the `email` claim; Entra `groups`
+  claims map to teams via an admin-configured group-to-team mapping.
+- SSO users can hold personal virtual keys — this is how the two enterprise
+  features compose.
+- Admin SSO is out of scope for v1; admins keep username + password.
+
+### Data model impact
+
+- The schema is unchanged: `virtual_keys` already supports `team_id` XOR
+  `user_id`. Enforcement is in the service layer — OSS rejects personal-key
+  creation (a team is required); enterprise allows both.
+- Invitations stay team-based in OSS. Enterprise adds personal invites and
+  SSO-provisioned users (no invite needed).
+- New tables when implementing SSO (migration 000002): `oidc_settings`
+  (singular config row) and `team_group_mappings` (Entra group ID → team ID).
+
+## QoS and budgets (the differentiator)
+
+Other gateways answer one question: allowed or denied. middLLMan answers a
+better one: how soon? The motivating scenario: a team running its own local
+inference cluster burns through its token budget while the GPUs sit idle.
+Classic gateways exclude that team (429) even though nobody else is waiting.
+middLLMan instead reduces their priority — they keep full access when
+capacity is free and wait only when others contend for it. This is SLURM's
+fair-share idea applied to an inference proxy.
+
+### Three layers
+
+1. **Metering** — every proxied request is counted in tokens (prompt +
+   completion) and attributed to the virtual key's owner (team or user).
+2. **Budgets** — a classic token allowance per team or user per period
+   (calendar month by default, daily optional), set by the admin.
+3. **QoS priority** — the owner's consumption ratio drives a priority weight;
+   requests are queued per upstream server and dispatched highest-weight
+   first. QoS never rejects — it only delays, and only under contention.
+
+### Weight function
+
+usage_ratio = tokens consumed this period / budget
+
+- ratio ≤ 0.5 → weight 1.0 (full priority)
+- 0.5 < ratio ≤ 1.0 → linear decay 1.0 → 0.5
+- ratio > 1.0 → linear decay 0.5 → 0.1 (reaching the floor at ratio 2.0)
+- floor 0.1: over-budget owners keep 10% priority — served whenever the
+  upstream has free capacity, last in line under contention
+- admin `priority_multiplier` per owner scales the weight (e.g. paid tiers)
+- aging: effective weight grows slightly with queue wait (default up to +0.5
+  over 10 minutes), so sustained contention cannot starve low-priority owners
+
+### Queue architecture
+
+- One priority queue per upstream server; a team hammering upstream A never
+  delays users of upstream B.
+- Each upstream has `max_concurrent_requests` (0 = unlimited); a dispatcher
+  goroutine per upstream acquires a slot, then pops the highest effective
+  weight (FIFO within equal weight), then forwards and streams the response.
+- The slot is held for the whole streaming response and released on
+  completion; token usage is recorded at completion (partial usage on error).
+- Queued requests hold the client connection; they carry
+  `X-middLLMan-Queue-Position` and `X-middLLMan-Weight` headers. Client
+  timeouts must account for queue wait.
+- Optional `max_queue_wait_seconds` per upstream: requests waiting longer are
+  rejected with 503 (default: unlimited).
+- Per-upstream `queue_bypass` toggle for direct pass-through (e.g. dedicated
+  single-tenant servers).
+
+### Hard budget (classic, optional)
+
+- Optional `hard_cap_tokens` per owner: beyond it, requests are rejected with
+  `429` and a `Retry-After` header (seconds until the period resets).
+- Default: no hard cap — budget exhaustion decays priority instead of
+  excluding the owner. Admins who want classic gateway behavior set the cap.
+- The hard-cap check runs at enqueue time and again at dispatch time.
+
+### Token counting
+
+- Preferred: the response `usage` field (`prompt_tokens`, `completion_tokens`,
+  `total_tokens`) — present on non-streaming responses and on streaming
+  responses with `stream_options.include_usage` (vLLM, Ollama, LiteLLM).
+- Fallback: estimate — prompt tokens from request body content (~4 chars per
+  token), completion tokens from streamed content length. Estimates are fine
+  for QoS/budget purposes and are marked as such in the admin UI.
+- Embeddings and other `/v1/*` endpoints report usage the same way.
+
+### Admin controls and UI
+
+- Set budget, period, hard cap, and priority multiplier per team/user.
+- Set `max_concurrent_requests`, `queue_bypass`, and `max_queue_wait_seconds`
+  per upstream.
+- QoS dashboard: consumption vs budget per owner, current weights, queue
+  depth and in-flight per upstream.
+
+### Data model additions (migration 000003)
+
+- `usage_events`: id, virtual_key_id, owner_type ('team'|'user'), owner_id,
+  upstream_server_id, prompt_tokens, completion_tokens, estimated (bool),
+  created_at — indexed on (owner_type, owner_id, created_at)
+- `budgets`: id, UNIQUE(owner_type, owner_id), tokens_limit, period
+  ('monthly'|'daily'), hard_cap_tokens (nullable), priority_multiplier
+  (default 1), created_at
+- `upstream_servers` gains `max_concurrent_requests` (default 0 = unlimited),
+  `queue_bypass` (default false), `max_queue_wait_seconds` (nullable)
+
+Consumption for the current period is computed lazily
+(`SUM(usage_events) WHERE owner AND created_at >= period_start`) — no
+background reset job needed.
+
 ## Data model
 
 ```sql
 admins            id, username UNIQUE, password_hash, created_at
-upstream_servers  id, name, base_url, api_key_encrypted, created_at
+upstream_servers  id, name, base_url, api_key_encrypted, created_at,
+                  max_concurrent_requests (default 0 = unlimited),
+                  queue_bypass (default false), max_queue_wait_seconds (nullable)
 teams             id, name, created_at
 users             id, email UNIQUE, password_hash, team_id REFERENCES teams NULL, created_at
 virtual_keys      id, key_encrypted, label, upstream_server_id REFERENCES upstream_servers,
@@ -76,11 +246,18 @@ virtual_keys      id, key_encrypted, label, upstream_server_id REFERENCES upstre
 invitations       id, token_hash, email, team_id REFERENCES teams NULL,
                   expires_at, used_at NULL, created_at
 sessions          id, token_hash, subject ('admin'|'user'), subject_id, expires_at
+usage_events      id, virtual_key_id, owner_type ('team'|'user'), owner_id,
+                  upstream_server_id, prompt_tokens, completion_tokens,
+                  estimated (bool), created_at
+budgets           id, UNIQUE(owner_type, owner_id), tokens_limit, period
+                  ('monthly'|'daily'), hard_cap_tokens (nullable),
+                  priority_multiplier (default 1), created_at
 ```
 
 Invariants:
 
-- A virtual key belongs to exactly one of: a team (shared) or a user (personal).
+- A virtual key belongs to exactly one of: a team (shared, OSS) or a user
+  (personal, enterprise only).
 - A virtual key is bound to exactly one upstream server.
 - An invitation is single-use and expiring (default 7 days).
 
@@ -90,12 +267,16 @@ Invariants:
 2. Admin creates a team (optional) and an invitation for a team or an individual;
    copies the invite link and sends it out-of-band.
 3. Invited user opens the link, sets a password, and is logged in. From `/me`
-   they retrieve their virtual key(s): their personal key and/or their team's
-   shared key(s).
+   they retrieve their virtual key(s): their team's shared key(s) (OSS), plus
+   their personal key in the enterprise edition. Enterprise users can also log
+   in via Entra ID SSO instead of an invitation.
 4. The user calls the proxy: `POST /v1/chat/completions` with
    `Authorization: Bearer mllm_…`. Any `/v1/*` path is forwarded to the key's
    upstream (covers vLLM, Ollama, LiteLLM, llama.cpp-style servers), with
-   streaming (SSE) pass-through.
+   streaming (SSE) pass-through. Requests pass through the QoS dispatcher:
+   queued per upstream at the owner's fair-share priority, dispatched
+   highest-priority-first up to the upstream's concurrency limit, and metered
+   in tokens on completion.
 
 ## HTTP API (v1)
 
@@ -119,13 +300,32 @@ Proxy:
 - `ANY /v1/*` — auth via `Authorization: Bearer <virtual key>`; 401 on
   unknown/revoked key, 502 on upstream failure.
 
+Enterprise additions (gated by license):
+
+- `GET /api/admin/license` — license status (edition, customer, expiry)
+- `GET /login/sso`, `GET /api/auth/sso/callback` — Entra ID OIDC login for end users
+- Personal-key creation/retrieval endpoints return `402` without a valid license
+
+QoS and budgets (admin):
+
+- `GET/POST /api/admin/budgets`, `PATCH/DELETE /api/admin/budgets/:owner` — per team/user budgets
+- `GET /api/admin/usage?owner=…&from=…&to=…` — consumption events/aggregates
+- `GET /api/admin/qos` — live view: weights, queue depths, in-flight per upstream
+- `PATCH /api/admin/upstreams/:id` — includes `max_concurrent_requests`, `queue_bypass`, `max_queue_wait_seconds`
+
+Client-facing QoS semantics:
+
+- Queued requests carry `X-middLLMan-Queue-Position` and `X-middLLMan-Weight` headers
+- Hard-cap exhaustion returns `429` with `Retry-After` (seconds until period reset)
+- QoS deprioritization never rejects; it only delays under contention
+
 ## Pages
 
 ```
 /            modern minimal landing: what it is, "Admin login", "Redeem invite"
 /login       admin login
 /invite/:t   redeem: set password → /me
-/app         admin dashboard: upstreams · teams · virtual keys · invitations
+/app         admin dashboard: upstreams · teams · virtual keys · invitations · budgets · QoS
 /me          end user: your virtual key(s) with copy button
 ```
 
@@ -144,18 +344,27 @@ Proxy:
 
 ## Milestones
 
-1. Scaffold: Go module, docker-compose (app + Postgres), embedded SQL migrations, env config
-2. Admin auth: first admin via `MLLM_ADMIN_USERNAME` / `MLLM_ADMIN_PASSWORD`, argon2id, DB sessions
-3. SPA shell + landing page + admin login
+1. Scaffold: Go module, docker-compose (app + Postgres), embedded SQL migrations, env config — done
+2. Admin auth: first admin via `MLLM_ADMIN_USERNAME` / `MLLM_ADMIN_PASSWORD`, argon2id, DB sessions — done
+3. SPA shell + landing page + admin login — done
 4. Upstream servers + teams CRUD (API + UI)
-5. Virtual keys + invitations + invite redeem flow (API + UI)
+5. Virtual keys (team-shared, OSS) + invitations + invite redeem flow (API + UI)
 6. Proxy pass-through with streaming
-7. Polish + Dockerfile + README
+7. Licensing core: `internal/license` (Ed25519 verify, status), `cmd/licensor` issue tool, `MLLM_LICENSE` / `MLLM_LICENSE_FILE`, gate middleware, admin license-status endpoint
+8. Enterprise: personal (user-specific) virtual keys behind the license gate
+9. Enterprise: Entra ID SSO — OIDC login, JIT user provisioning, group-to-team mapping (migration 000002)
+10. Polish + Dockerfile + README — LICENSE (Apache-2.0) and NOTICE are already in place
+11. Token metering: usage_events (migration 000003), streaming-aware token counting, attribution to key owner
+12. Budgets: budgets table, admin CRUD + UI, consumption views, optional hard cap with 429 + Retry-After
+13. QoS dispatcher: per-upstream priority queues, max-concurrent, fair-share weights with aging, queue headers, QoS dashboard
 
 ## Non-goals for v1
 
-- Usage metering / analytics / cost tracking (schema leaves room for a request log later)
-- Rate limiting, quotas, model routing/allowlists
+- Analytics dashboards / cost tracking beyond QoS consumption views (usage_events leaves room to add them)
+- Rate limiting (requests-per-minute); model routing/allowlists
 - Email sending (invites are copied manually)
 - User self-registration without an invitation
 - Roles beyond a single admin
+- Admin SSO (admins keep username + password in v1)
+- Seat or usage limits inside the license (edition + expiry + customer identity only)
+- Hard anti-tamper protection for enterprise features (runtime gating only; a private-repo overlay is possible future hardening)

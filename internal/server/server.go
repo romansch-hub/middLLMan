@@ -8,16 +8,26 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/romansch-hub/middLLMan/internal/config"
 	"github.com/romansch-hub/middLLMan/internal/web"
 )
 
-// New builds the root HTTP handler. Admin/user API routes and the /v1/*
-// proxy are added in later milestones; the pool is wired through for them.
-func New(pool *pgxpool.Pool) http.Handler {
+// New builds the root HTTP handler.
+func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
+	s := &Server{pool: pool, cfg: cfg}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", health)
+	mux.HandleFunc("POST /api/admin/login", s.adminLogin)
+	mux.HandleFunc("POST /api/admin/logout", s.adminLogout)
+	mux.Handle("GET /api/admin/me", s.requireAdmin(http.HandlerFunc(s.adminMe)))
 	mux.Handle("/", web.Handler())
 	return logging(mux)
+}
+
+// Server carries shared dependencies for HTTP handlers.
+type Server struct {
+	pool *pgxpool.Pool
+	cfg  config.Config
 }
 
 func health(w http.ResponseWriter, r *http.Request) {

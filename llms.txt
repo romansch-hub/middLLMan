@@ -1,0 +1,52 @@
+# middLLMan
+
+> A self-hosted middleman between AI inference servers and your users: an AI inference proxy with virtual API keys, teams, and invite-based onboarding.
+
+middLLMan is a self-hosted AI inference proxy with API key management, written
+in Go with a React SPA frontend and PostgreSQL storage. An administrator
+registers upstream inference servers (URL + optional API key), issues virtual
+keys to teams or individuals, and invites users by link. Users log in, retrieve
+their virtual key, and call any OpenAI-compatible endpoint through middLLMan;
+the real upstream API key never leaves the server. The project uses an
+open-core model: an OSS edition and an Enterprise edition (Entra ID SSO,
+personal user-specific keys) unlocked by a signed license. v1 is in active
+development (milestone 1, the scaffold, is complete).
+
+## Docs
+
+- [README.md](README.md): Project overview, features, how it works, quick start, configuration, architecture, and development setup
+- [docs/plan.md](docs/plan.md): Full v1 plan — decisions, data model, core flows, HTTP API surface, security notes, and milestones
+
+## Source
+
+- [cmd/server/main.go](cmd/server/main.go): Entrypoint — loads config, connects to PostgreSQL, runs migrations, serves HTTP with graceful shutdown
+- [internal/config/config.go](internal/config/config.go): Environment configuration with best-effort .env loading
+- [internal/db/db.go](internal/db/db.go): PostgreSQL connection pool (pgx/v5)
+- [internal/migrations/migrations.go](internal/migrations/migrations.go): Embedded SQL migration runner (transactional, tracked in schema_migrations)
+- [internal/migrations/sql/000001_init.sql](internal/migrations/sql/000001_init.sql): Initial database schema — admins, upstream_servers, teams, users, virtual_keys, invitations, sessions
+- [internal/server/server.go](internal/server/server.go): HTTP router — health endpoint, SPA serving, request logging
+- [internal/web/web.go](internal/web/web.go): Embedded SPA handler with fallback to index.html for client-side routes
+- [internal/web/dist/index.html](internal/web/dist/index.html): Placeholder page until the React SPA lands (milestone 3)
+
+## Frontend
+
+- [web/package.json](web/package.json): SPA dependencies and scripts (React, Vite, Tailwind)
+- [web/vite.config.ts](web/vite.config.ts): Vite config — builds into internal/web/dist, dev proxy for /api
+- [web/src/main.tsx](web/src/main.tsx): SPA entrypoint — router + auth provider
+- [web/src/App.tsx](web/src/App.tsx): Routes — landing, login, protected /app dashboard
+- [web/src/lib/auth.tsx](web/src/lib/auth.tsx): Admin auth context (session check, login, logout)
+- [web/src/pages/Landing.tsx](web/src/pages/Landing.tsx): Public landing page
+- [web/src/pages/Login.tsx](web/src/pages/Login.tsx): Admin login page
+- [web/src/components/DashboardLayout.tsx](web/src/components/DashboardLayout.tsx): Admin dashboard shell (nav, logout)
+
+## Configuration
+
+- [.env.example](.env.example): Environment variables — listen address, database URL, initial admin credentials, encryption key
+- [docker-compose.yml](docker-compose.yml): Development setup — PostgreSQL 16 plus the app via `go run`
+- [go.mod](go.mod): Go module definition and dependencies
+
+## Optional
+
+- [LICENSE](LICENSE): Apache License 2.0 (full text)
+- [NOTICE](NOTICE): Copyright and attribution notice
+- [.gitignore](.gitignore): Ignored files (.env, build artifacts)
