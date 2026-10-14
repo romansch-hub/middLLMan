@@ -1,6 +1,6 @@
 import { apiFetch } from "./api";
 
-export type Upstream = {
+export type Provider = {
   id: number;
   name: string;
   base_url: string;
@@ -35,18 +35,18 @@ async function asJSON<T>(r: Response): Promise<T> {
   return r.json();
 }
 
-export async function listUpstreams(): Promise<Upstream[]> {
+export async function listProviders(): Promise<Provider[]> {
   return asJSON(await apiFetch("/api/admin/upstreams"));
 }
 
-export async function createUpstream(input: {
+export async function createProvider(input: {
   name: string;
   base_url: string;
   api_key?: string;
   max_concurrent_requests?: number;
   queue_bypass?: boolean;
   max_queue_wait_seconds?: number;
-}): Promise<Upstream> {
+}): Promise<Provider> {
   return asJSON(
     await apiFetch("/api/admin/upstreams", {
       method: "POST",
@@ -55,7 +55,7 @@ export async function createUpstream(input: {
   );
 }
 
-export async function updateUpstream(
+export async function updateProvider(
   id: number,
   patch: {
     name?: string;
@@ -65,7 +65,7 @@ export async function updateUpstream(
     queue_bypass?: boolean;
     max_queue_wait_seconds?: number | null;
   },
-): Promise<Upstream> {
+): Promise<Provider> {
   return asJSON(
     await apiFetch(`/api/admin/upstreams/${id}`, {
       method: "PATCH",
@@ -74,7 +74,7 @@ export async function updateUpstream(
   );
 }
 
-export async function deleteUpstream(id: number): Promise<void> {
+export async function deleteProvider(id: number): Promise<void> {
   const r = await apiFetch(`/api/admin/upstreams/${id}`, { method: "DELETE" });
   if (!r.ok) return unwrap(r);
 }
@@ -346,7 +346,7 @@ export async function listUsage(params?: {
   return asJSON(await apiFetch(`/api/admin/usage${qs ? `?${qs}` : ""}`));
 }
 
-export type QoSUpstreamStatus = {
+export type QoSProviderStatus = {
   upstream_id: number;
   name: string;
   queue_depth: number;
@@ -357,7 +357,7 @@ export type QoSUpstreamStatus = {
 };
 
 export type QoSStatus = {
-  upstreams: QoSUpstreamStatus[];
+  upstreams: QoSProviderStatus[];
 };
 
 export async function getQoSStatus(): Promise<QoSStatus> {

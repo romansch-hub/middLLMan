@@ -78,7 +78,7 @@ export default function Me() {
             Your keys
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Use these virtual keys to call the inference API. The real upstream
+            Use these virtual keys to call the inference API. The real provider
             API key never leaves the server.
             {user?.team_name ? (
               <>
@@ -155,7 +155,7 @@ export default function Me() {
                     </button>
                   </div>
                   <p className="mt-2 text-xs text-slate-500">
-                    Upstream: {k.upstream_base_url}
+                    Provider: {k.upstream_base_url}
                   </p>
                 </div>
               ))}

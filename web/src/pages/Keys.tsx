@@ -3,12 +3,12 @@ import {
   createKey,
   listKeys,
   listTeams,
-  listUpstreams,
+  listProviders,
   listUsers,
   revokeKey,
   type AdminUser,
   type Team,
-  type Upstream,
+  type Provider,
   type VirtualKey,
 } from "../lib/admin";
 
@@ -30,7 +30,7 @@ export default function Keys() {
   const [keys, setKeys] = useState<VirtualKey[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
-  const [upstreams, setUpstreams] = useState<Upstream[]>([]);
+  const [providers, setProviders] = useState<Provider[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -39,7 +39,7 @@ export default function Keys() {
   const [scope, setScope] = useState<"team" | "user">("team");
   const [teamID, setTeamID] = useState<string>("");
   const [userID, setUserID] = useState<string>("");
-  const [upstreamID, setUpstreamID] = useState<string>("");
+  const [providerID, setProviderID] = useState<string>("");
   const [submitting, setSubmitting] = useState(false);
 
   // After creation, show the plaintext key once.
@@ -53,12 +53,12 @@ export default function Keys() {
         listKeys(),
         listTeams(),
         listUsers(),
-        listUpstreams(),
+        listProviders(),
       ]);
       setKeys(k);
       setTeams(t);
       setUsers(usr);
-      setUpstreams(u);
+      setProviders(u);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load keys.");
     } finally {
@@ -76,7 +76,7 @@ export default function Keys() {
     setScope("team");
     setTeamID("");
     setUserID("");
-    setUpstreamID("");
+    setProviderID("");
   };
 
   const onSubmit = async (e: FormEvent) => {
@@ -91,7 +91,7 @@ export default function Keys() {
         upstream_server_id: number;
       } = {
         label,
-        upstream_server_id: Number(upstreamID),
+        upstream_server_id: Number(providerID),
       };
       if (scope === "team") {
         input.team_id = Number(teamID);
@@ -139,8 +139,8 @@ export default function Keys() {
     }
     return "—";
   };
-  const upstreamName = (id: number) =>
-    upstreams.find((u) => u.id === id)?.name ?? `#${id}`;
+  const providerName = (id: number) =>
+    providers.find((u) => u.id === id)?.name ?? `#${id}`;
 
   return (
     <div>
@@ -268,15 +268,15 @@ export default function Keys() {
               </label>
             )}
             <label className="block text-sm text-slate-400">
-              Upstream server
+              Provider server
               <select
                 required
-                value={upstreamID}
-                onChange={(e) => setUpstreamID(e.target.value)}
+                value={providerID}
+                onChange={(e) => setProviderID(e.target.value)}
                 className={inputClass}
               >
-                <option value="">Select an upstream…</option>
-                {upstreams.map((u) => (
+                <option value="">Select a provider…</option>
+                {providers.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.name}
                   </option>
@@ -312,7 +312,7 @@ export default function Keys() {
               <th className="px-4 py-3 font-medium">Label</th>
               <th className="px-4 py-3 font-medium">Scope</th>
               <th className="px-4 py-3 font-medium">Owner</th>
-              <th className="px-4 py-3 font-medium">Upstream</th>
+              <th className="px-4 py-3 font-medium">Provider</th>
               <th className="px-4 py-3 font-medium">Created</th>
               <th className="px-4 py-3 font-medium">Status</th>
               <th className="px-4 py-3 font-medium text-right">Actions</th>
@@ -344,7 +344,7 @@ export default function Keys() {
                   </td>
                   <td className="px-4 py-3 text-slate-300">{ownerLabel(k)}</td>
                   <td className="px-4 py-3 text-slate-300">
-                    {upstreamName(k.upstream_server_id)}
+                    {providerName(k.upstream_server_id)}
                   </td>
                   <td className="px-4 py-3 text-slate-400">
                     {formatDate(k.created_at)}

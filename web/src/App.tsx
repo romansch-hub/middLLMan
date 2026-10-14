@@ -2,7 +2,7 @@ import { Route, Routes } from "react-router-dom";
 import Landing from "./pages/Landing";
 import Login from "./pages/Login";
 import Overview from "./pages/Overview";
-import Upstreams from "./pages/Upstreams";
+import Providers from "./pages/Providers";
 import Teams from "./pages/Teams";
 import Keys from "./pages/Keys";
 import Invitations from "./pages/Invitations";
@@ -34,10 +34,10 @@ export default function App() {
         }
       >
         <Route index element={<Overview />} />
-        <Route path="upstreams" element={<Upstreams />} />
+        <Route path="upstreams" element={<Providers />} />
         <Route path="teams" element={<Teams />} />
         <Route path="keys" element={<Keys />} />
-        <Route path="invitations" element={<Invitations />} />
+        <Route path="settings/invitations" element={<Invitations />} />
         <Route path="budgets" element={<Budgets />} />
         <Route path="usage" element={<QoS />} />
         <Route path="sso" element={<SSO />} />

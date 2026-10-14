@@ -1,10 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
-  createUpstream,
-  deleteUpstream,
-  listUpstreams,
-  updateUpstream,
-  type Upstream,
+  createProvider,
+  deleteProvider,
+  listProviders,
+  updateProvider,
+  type Provider,
 } from "../lib/admin";
 
 const inputClass =
@@ -21,13 +21,13 @@ function formatDate(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString();
 }
 
-export default function Upstreams() {
-  const [upstreams, setUpstreams] = useState<Upstream[]>([]);
+export default function Providers() {
+  const [providers, setProviders] = useState<Provider[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Form state: editing holds the upstream being edited, null when creating.
-  const [editing, setEditing] = useState<Upstream | null>(null);
+  // Form state: editing holds the provider being edited, null when creating.
+  const [editing, setEditing] = useState<Provider | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
   const [baseURL, setBaseURL] = useState("");
@@ -40,9 +40,9 @@ export default function Upstreams() {
   const load = async () => {
     setError(null);
     try {
-      setUpstreams(await listUpstreams());
+      setProviders(await listProviders());
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load upstreams.");
+      setError(e instanceof Error ? e.message : "Failed to load providers.");
     } finally {
       setLoading(false);
     }
@@ -63,7 +63,7 @@ export default function Upstreams() {
     setMaxQueueWait("");
   };
 
-  const startEdit = (u: Upstream) => {
+  const startEdit = (u: Provider) => {
     setEditing(u);
     setShowForm(true);
     setName(u.name);
@@ -112,9 +112,9 @@ export default function Upstreams() {
           ...qos,
         };
         if (apiKey !== "") patch.api_key = apiKey;
-        await updateUpstream(editing.id, patch);
+        await updateProvider(editing.id, patch);
       } else {
-        await createUpstream({
+        await createProvider({
           name,
           base_url: baseURL,
           api_key: apiKey || undefined,
@@ -124,27 +124,27 @@ export default function Upstreams() {
       resetForm();
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save upstream.");
+      setError(err instanceof Error ? err.message : "Failed to save provider.");
     } finally {
       setSubmitting(false);
     }
   };
 
-  const onDelete = async (u: Upstream) => {
+  const onDelete = async (u: Provider) => {
     if (
       !window.confirm(
-        `Delete upstream "${u.name}"? Virtual keys bound to it are revoked.`,
+        `Delete provider "${u.name}"? Virtual keys bound to it are revoked.`,
       )
     ) {
       return;
     }
     setError(null);
     try {
-      await deleteUpstream(u.id);
+      await deleteProvider(u.id);
       if (editing?.id === u.id) resetForm();
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete upstream.");
+      setError(err instanceof Error ? err.message : "Failed to delete provider.");
     }
   };
 
@@ -153,7 +153,7 @@ export default function Upstreams() {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-white">
-            Upstream servers
+            Provider servers
           </h1>
           <p className="mt-1 text-sm text-slate-400">
             Inference servers middLLMan proxies to. API keys are stored
@@ -162,7 +162,7 @@ export default function Upstreams() {
         </div>
         {!showForm && (
           <button onClick={() => { setEditing(null); setShowForm(true); setError(null); }} className={buttonClass}>
-            Add upstream
+            Add provider
           </button>
         )}
       </div>
@@ -179,7 +179,7 @@ export default function Upstreams() {
           className="mt-6 rounded-xl border border-white/10 bg-white/[0.03] p-6"
         >
           <h2 className="text-sm font-medium text-white">
-            {editing ? `Edit upstream "${editing.name}"` : "New upstream"}
+            {editing ? `Edit provider "${editing.name}"` : "New provider"}
           </h2>
           <div className="mt-4 grid gap-4 sm:grid-cols-2">
             <label className="block text-sm text-slate-400">
@@ -257,7 +257,7 @@ export default function Upstreams() {
                 ? "Saving…"
                 : editing
                   ? "Save changes"
-                  : "Create upstream"}
+                  : "Create provider"}
             </button>
             <button
               type="button"
@@ -290,14 +290,14 @@ export default function Upstreams() {
                   Loading…
                 </td>
               </tr>
-            ) : upstreams.length === 0 ? (
+            ) : providers.length === 0 ? (
               <tr>
                 <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
-                  No upstream servers yet.
+                  No provider servers yet.
                 </td>
               </tr>
             ) : (
-              upstreams.map((u) => (
+              providers.map((u) => (
                 <tr key={u.id} className="border-b border-white/5 last:border-0">
                   <td className="px-4 py-3 text-white">{u.name}</td>
                   <td className="px-4 py-3 text-slate-300">{u.base_url}</td>

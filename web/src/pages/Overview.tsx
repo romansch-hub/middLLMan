@@ -101,7 +101,7 @@ export default function Overview() {
               to="/app/upstreams"
               className="text-indigo-400 hover:text-indigo-300"
             >
-              upstream inference server
+              provider inference server
             </Link>{" "}
             (name, base URL, API key).
           </li>

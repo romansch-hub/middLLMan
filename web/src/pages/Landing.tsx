@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 const features = [
   {
     title: "Virtual keys",
-    text: "Issue mllm_… keys to teams or individuals. Real upstream API keys stay on the server, encrypted at rest.",
+    text: "Issue mllm_… keys to teams or individuals. Real provider API keys stay on the server, encrypted at rest.",
   },
   {
     title: "Teams & invitations",
@@ -44,7 +44,7 @@ export default function Landing() {
             your users.
           </p>
           <p className="mt-2 max-w-xl text-sm text-slate-500">
-            Register upstream servers, issue virtual keys to teams, invite
+            Register provider servers, issue virtual keys to teams, invite
             users by link — and let them call any OpenAI-compatible endpoint
             without ever seeing the real API key.
           </p>

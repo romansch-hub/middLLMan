@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import {
   getQoSStatus,
-  listUpstreams,
+  listProviders,
   listUsage,
   type QoSStatus,
-  type Upstream,
+  type Provider,
   type UsageEvent,
 } from "../lib/admin";
 
@@ -23,7 +23,7 @@ function formatDate(iso: string): string {
 export default function QoS() {
   const [qos, setQos] = useState<QoSStatus | null>(null);
   const [events, setEvents] = useState<UsageEvent[]>([]);
-  const [upstreams, setUpstreams] = useState<Upstream[]>([]);
+  const [providers, setProviders] = useState<Provider[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -33,11 +33,11 @@ export default function QoS() {
       const [q, e, u] = await Promise.all([
         getQoSStatus(),
         listUsage(),
-        listUpstreams(),
+        listProviders(),
       ]);
       setQos(q);
       setEvents(e);
-      setUpstreams(u);
+      setProviders(u);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load data.");
     } finally {
@@ -58,8 +58,8 @@ export default function QoS() {
     return () => clearInterval(interval);
   }, []);
 
-  const upstreamName = (id: number) =>
-    upstreams.find((u) => u.id === id)?.name ?? `#${id}`;
+  const providerName = (id: number) =>
+    providers.find((u) => u.id === id)?.name ?? `#${id}`;
 
   const totalTokens = events.reduce((sum, e) => sum + e.total_tokens, 0);
   const estimatedCount = events.filter((e) => e.estimated).length;
@@ -76,7 +76,7 @@ export default function QoS() {
             Usage &amp; QoS
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Token consumption events and live queue status for all upstreams.
+            Token consumption events and live queue status for all providers.
             QoS status refreshes every 5 seconds.
           </p>
         </div>
@@ -127,7 +127,7 @@ export default function QoS() {
       <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {qos?.upstreams.length === 0 ? (
           <div className="rounded-xl border border-white/10 bg-white/[0.03] p-5 text-sm text-slate-500">
-            No upstreams registered.
+            No providers registered.
           </div>
         ) : (
           qos?.upstreams.map((u) => (
@@ -181,7 +181,7 @@ export default function QoS() {
             <tr>
               <th className="px-4 py-3 font-medium">Time</th>
               <th className="px-4 py-3 font-medium">Owner</th>
-              <th className="px-4 py-3 font-medium">Upstream</th>
+              <th className="px-4 py-3 font-medium">Provider</th>
               <th className="px-4 py-3 font-medium text-right">Prompt</th>
               <th className="px-4 py-3 font-medium text-right">Completion</th>
               <th className="px-4 py-3 font-medium text-right">Total</th>
@@ -208,7 +208,7 @@ export default function QoS() {
                     #{e.owner_id}
                   </td>
                   <td className="px-4 py-3 text-slate-300">
-                    {upstreamName(e.upstream_server_id)}
+                    {providerName(e.upstream_server_id)}
                   </td>
                   <td className="px-4 py-3 text-right text-slate-300">
                     {formatNumber(e.prompt_tokens)}
