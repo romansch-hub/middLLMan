@@ -15,7 +15,7 @@ import (
 
 // New builds the root HTTP handler.
 func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
-	s := &Server{pool: pool, cfg: cfg}
+	s := &Server{pool: pool, cfg: cfg, qos: newQoSManager(pool)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", health)
 	mux.HandleFunc("POST /api/admin/login", s.adminLogin)
@@ -41,6 +41,13 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.Handle("DELETE /api/admin/invitations/{id}", s.requireAdmin(http.HandlerFunc(s.deleteInvitation)))
 
 	mux.Handle("GET /api/admin/license", s.requireAdmin(http.HandlerFunc(s.licenseStatus)))
+
+	// Budgets, usage, QoS (admin).
+	mux.Handle("GET /api/admin/budgets", s.requireAdmin(http.HandlerFunc(s.listBudgets)))
+	mux.Handle("POST /api/admin/budgets", s.requireAdmin(http.HandlerFunc(s.createBudget)))
+	mux.Handle("DELETE /api/admin/budgets", s.requireAdmin(http.HandlerFunc(s.deleteBudget)))
+	mux.Handle("GET /api/admin/usage", s.requireAdmin(http.HandlerFunc(s.usageStats)))
+	mux.Handle("GET /api/admin/qos", s.requireAdmin(http.HandlerFunc(s.qosDashboard)))
 
 	// Enterprise SSO admin endpoints (gated by license).
 	mux.Handle("GET /api/admin/sso", s.requireAdmin(http.HandlerFunc(s.getSSOSettings)))
@@ -72,6 +79,7 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 type Server struct {
 	pool *pgxpool.Pool
 	cfg  config.Config
+	qos  *qosManager
 }
 
 func health(w http.ResponseWriter, r *http.Request) {

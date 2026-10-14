@@ -159,8 +159,8 @@ HTTP API surface, and milestones — is in [docs/plan.md](docs/plan.md).
 | 9. Enterprise: Entra ID SSO | Planned |
 | 10. Polish + Dockerfile + README + LICENSE | Done |
 | 11. Token metering (usage events, streaming-aware counting) | Planned |
-| 12. Budgets (per team/user allowances, admin UI, optional hard cap) | Planned |
-| 13. QoS dispatcher (priority queues, fair-share weights, dashboard) | Planned |
+| 12. Budgets (per team/user allowances, admin UI, optional hard cap) | Done |
+| 13. QoS dispatcher (priority queues, fair-share weights, dashboard) | Done |
 
 ## Development
 

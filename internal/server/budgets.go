@@ -1,0 +1,262 @@
+package server
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// listBudgets returns all budgets with consumption stats.
+func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(),
+		`SELECT b.id, b.owner_type, b.owner_id, b.tokens_limit, b.period,
+		        b.hard_cap_tokens, b.priority_multiplier, b.created_at,
+		        COALESCE(t.name, u.email, ''), u2.email
+		 FROM budgets b
+		 LEFT JOIN teams t ON b.owner_type = 'team' AND t.id = b.owner_id
+		 LEFT JOIN users u ON b.owner_type = 'user' AND u.id = b.owner_id
+		 LEFT JOIN users u2 ON b.owner_type = 'team' AND u2.id IS NULL
+		 ORDER BY b.owner_type, b.owner_id`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	defer rows.Close()
+
+	budgets := []budget{}
+	for rows.Next() {
+		var b budget
+		var teamName, userEmail1, userEmail2 *string
+		if err := rows.Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
+			&b.HardCapTokens, &b.PriorityMultiplier, &b.CreatedAt,
+			&teamName, &userEmail1, &userEmail2); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		if teamName != nil {
+			b.OwnerName = *teamName
+		} else if userEmail1 != nil {
+			b.OwnerName = *userEmail1
+		} else if userEmail2 != nil {
+			b.OwnerName = *userEmail2
+		}
+
+		// Add consumption stats.
+		consumed, _ := getConsumption(r.Context(), s.pool, b.OwnerType, b.OwnerID, b.Period)
+		b.Consumed = consumed
+		if b.TokensLimit > 0 {
+			b.UsageRatio = float64(consumed) / float64(b.TokensLimit)
+		}
+		b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, b.OwnerType, b.OwnerID, 0)
+		budgets = append(budgets, b)
+	}
+	if err := rows.Err(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, budgets)
+}
+
+type createBudgetRequest struct {
+	OwnerType          string `json:"owner_type"` // "team" or "user"
+	OwnerID            int64  `json:"owner_id"`
+	TokensLimit        int64  `json:"tokens_limit"`
+	Period             string `json:"period"` // "monthly" or "daily"
+	HardCapTokens      *int64 `json:"hard_cap_tokens"`
+	PriorityMultiplier *float64 `json:"priority_multiplier"`
+}
+
+// createBudget creates or replaces a budget for an owner.
+func (s *Server) createBudget(w http.ResponseWriter, r *http.Request) {
+	var req createBudgetRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.OwnerType != "team" && req.OwnerType != "user" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_type must be 'team' or 'user'"})
+		return
+	}
+	if req.TokensLimit <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tokens_limit must be positive"})
+		return
+	}
+	if req.Period != "monthly" && req.Period != "daily" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "period must be 'monthly' or 'daily'"})
+		return
+	}
+
+	multiplier := 1.0
+	if req.PriorityMultiplier != nil {
+		multiplier = *req.PriorityMultiplier
+	}
+
+	// Verify owner exists.
+	table := "teams"
+	if req.OwnerType == "user" {
+		table = "users"
+	}
+	var exists bool
+	err := s.pool.QueryRow(r.Context(),
+		`SELECT EXISTS(SELECT 1 FROM `+table+` WHERE id = $1)`, req.OwnerID,
+	).Scan(&exists)
+	if err != nil || !exists {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner not found"})
+		return
+	}
+
+	var b budget
+	err = s.pool.QueryRow(r.Context(),
+		`INSERT INTO budgets (owner_type, owner_id, tokens_limit, period, hard_cap_tokens, priority_multiplier)
+		 VALUES ($1, $2, $3, $4, $5, $6)
+		 ON CONFLICT (owner_type, owner_id) DO UPDATE SET
+		   tokens_limit = EXCLUDED.tokens_limit,
+		   period = EXCLUDED.period,
+		   hard_cap_tokens = EXCLUDED.hard_cap_tokens,
+		   priority_multiplier = EXCLUDED.priority_multiplier
+		 RETURNING id, owner_type, owner_id, tokens_limit, period, hard_cap_tokens,
+		           priority_multiplier, created_at`,
+		req.OwnerType, req.OwnerID, req.TokensLimit, req.Period, req.HardCapTokens, multiplier,
+	).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
+		&b.HardCapTokens, &b.PriorityMultiplier, &b.CreatedAt)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+
+	// Add consumption stats.
+	consumed, _ := getConsumption(r.Context(), s.pool, b.OwnerType, b.OwnerID, b.Period)
+	b.Consumed = consumed
+	if b.TokensLimit > 0 {
+		b.UsageRatio = float64(consumed) / float64(b.TokensLimit)
+	}
+	b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, b.OwnerType, b.OwnerID, 0)
+
+	writeJSON(w, http.StatusCreated, b)
+}
+
+// deleteBudget removes a budget.
+func (s *Server) deleteBudget(w http.ResponseWriter, r *http.Request) {
+	ownerType := r.URL.Query().Get("owner_type")
+	ownerIDStr := r.URL.Query().Get("owner_id")
+	if ownerType == "" || ownerIDStr == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_type and owner_id query params are required"})
+		return
+	}
+	ownerID, err := strconv.ParseInt(ownerIDStr, 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid owner_id"})
+		return
+	}
+
+	tag, err := s.pool.Exec(r.Context(),
+		`DELETE FROM budgets WHERE owner_type = $1 AND owner_id = $2`, ownerType, ownerID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "budget not found"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// usageStats returns consumption events/aggregates.
+func (s *Server) usageStats(w http.ResponseWriter, r *http.Request) {
+	ownerType := r.URL.Query().Get("owner_type")
+	ownerIDStr := r.URL.Query().Get("owner_id")
+	fromStr := r.URL.Query().Get("from")
+	toStr := r.URL.Query().Get("to")
+
+	// Default: last 30 days.
+	from := time.Now().AddDate(0, 0, -30)
+	to := time.Now()
+	if fromStr != "" {
+		if t, err := time.Parse("2006-01-02", fromStr); err == nil {
+			from = t
+		}
+	}
+	if toStr != "" {
+		if t, err := time.Parse("2006-01-02", toStr); err == nil {
+			to = t.Add(24*time.Hour - time.Second)
+		}
+	}
+
+	query := `SELECT id, virtual_key_id, owner_type, owner_id, upstream_server_id,
+	                 prompt_tokens, completion_tokens, estimated, created_at
+	          FROM usage_events WHERE created_at >= $1 AND created_at <= $2`
+	args := []any{from, to}
+	if ownerType != "" && ownerIDStr != "" {
+		ownerID, err := strconv.ParseInt(ownerIDStr, 10, 64)
+		if err == nil {
+			query += ` AND owner_type = $3 AND owner_id = $4`
+			args = append(args, ownerType, ownerID)
+		}
+	}
+	query += ` ORDER BY created_at DESC LIMIT 500`
+
+	rows, err := s.pool.Query(r.Context(), query, args...)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	defer rows.Close()
+
+	type event struct {
+		ID               int64     `json:"id"`
+		VirtualKeyID     int64     `json:"virtual_key_id"`
+		OwnerType        string    `json:"owner_type"`
+		OwnerID          int64     `json:"owner_id"`
+		UpstreamServerID int64     `json:"upstream_server_id"`
+		PromptTokens     int64     `json:"prompt_tokens"`
+		CompletionTokens int64     `json:"completion_tokens"`
+		TotalTokens      int64     `json:"total_tokens"`
+		Estimated        bool      `json:"estimated"`
+		CreatedAt        time.Time `json:"created_at"`
+	}
+	events := []event{}
+	for rows.Next() {
+		var e event
+		if err := rows.Scan(&e.ID, &e.VirtualKeyID, &e.OwnerType, &e.OwnerID,
+			&e.UpstreamServerID, &e.PromptTokens, &e.CompletionTokens, &e.Estimated, &e.CreatedAt); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		e.TotalTokens = e.PromptTokens + e.CompletionTokens
+		events = append(events, e)
+	}
+	writeJSON(w, http.StatusOK, events)
+}
+
+// qosDashboard returns live QoS status.
+func (s *Server) qosDashboard(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(),
+		`SELECT id, name, max_concurrent_requests, queue_bypass, max_queue_wait_seconds
+		 FROM upstream_servers ORDER BY id`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	defer rows.Close()
+
+	status := qosStatus{Upstreams: []upstreamQoSStatus{}}
+	for rows.Next() {
+		var u upstreamQoSStatus
+		if err := rows.Scan(&u.UpstreamID, &u.Name, &u.MaxConcurrent, &u.QueueBypass, &u.MaxQueueWaitSecs); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		if s.qos != nil {
+			if d, err := s.qos.getDispatcher(r.Context(), u.UpstreamID); err == nil {
+				u.QueueDepth = d.queueDepth()
+				u.InFlight = d.inFlightCount()
+			}
+		}
+		status.Upstreams = append(status.Upstreams, u)
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+var _ = pgx.ErrNoRows

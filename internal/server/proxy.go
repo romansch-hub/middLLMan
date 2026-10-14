@@ -1,9 +1,11 @@
 package server
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -75,16 +77,79 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 3b. QoS: hard-cap check, then queue through the dispatcher.
+	retryAfter, err := checkHardCap(r.Context(), s.pool, ownerType, ownerID)
+	if err == nil && retryAfter > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": "hard budget cap exceeded",
+		})
+		return
+	}
+
+	dispatcher, err := s.qos.getDispatcher(r.Context(), upstreamID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+
+	// Wrap the rest of the proxy logic in a closure so it can be deferred
+	// through the QoS queue.
+	proxyForward := func() {
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID)
+	}
+
+	if !dispatcher.bypass {
+		// Compute fair-share weight and enqueue.
+		weight := computeOwnerWeight(r.Context(), s.pool, ownerType, ownerID, 0)
+		queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, proxyForward)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+
+		// Set queue headers while waiting.
+		w.Header().Set("X-middLLMan-Queue-Position", fmt.Sprintf("%d", queued.queuePos))
+		w.Header().Set("X-middLLMan-Weight", fmt.Sprintf("%.4f", weight))
+
+		// Wait for dispatch or timeout.
+		var waitCh <-chan time.Time
+		if dispatcher.maxQueueWait > 0 {
+			timer := time.NewTimer(dispatcher.maxQueueWait)
+			defer timer.Stop()
+			waitCh = timer.C
+		}
+
+		select {
+		case <-queued.done:
+			// Dispatched — forwardToUpstream already ran.
+		case <-waitCh:
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "queue wait timeout"})
+			return
+		case <-r.Context().Done():
+			return
+		}
+		return
+	}
+
+	// Queue bypass: forward directly.
+	proxyForward()
+}
+
+// forwardToUpstream executes the actual upstream request with metering.
+// This is called either directly (queue bypass) or by the QoS dispatcher.
+func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseURL, apiKey string, keyID int64, ownerType string, ownerID, upstreamID int64) {
 	// 4. Read the request body (needed for prompt token estimation and
 	// to forward to the upstream).
 	var reqBody []byte
 	if r.Body != nil {
-		reqBody, err = io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
 			return
 		}
 		r.Body.Close()
+		reqBody = body
 	}
 	promptEstimate := estimatePromptTokens(reqBody)
 

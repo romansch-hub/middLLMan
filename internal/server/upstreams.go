@@ -17,28 +17,38 @@ import (
 // The API key itself is never returned after creation — only whether one is
 // set.
 type upstreamServer struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	BaseURL   string    `json:"base_url"`
-	HasAPIKey bool      `json:"has_api_key"`
-	CreatedAt time.Time `json:"created_at"`
+	ID                   int64     `json:"id"`
+	Name                 string    `json:"name"`
+	BaseURL              string    `json:"base_url"`
+	HasAPIKey            bool      `json:"has_api_key"`
+	MaxConcurrentRequests int      `json:"max_concurrent_requests"`
+	QueueBypass          bool      `json:"queue_bypass"`
+	MaxQueueWaitSeconds  *int      `json:"max_queue_wait_seconds"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
 type upstreamCreateRequest struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"base_url"`
-	APIKey  string `json:"api_key"`
+	Name                 string `json:"name"`
+	BaseURL              string `json:"base_url"`
+	APIKey               string `json:"api_key"`
+	MaxConcurrentRequests *int   `json:"max_concurrent_requests"`
+	QueueBypass          *bool  `json:"queue_bypass"`
+	MaxQueueWaitSeconds  *int   `json:"max_queue_wait_seconds"`
 }
 
 // upstreamPatchRequest uses pointers for PATCH semantics: a nil field is left
 // unchanged, an empty api_key clears the stored key.
 type upstreamPatchRequest struct {
-	Name    *string `json:"name"`
-	BaseURL *string `json:"base_url"`
-	APIKey  *string `json:"api_key"`
+	Name                 *string `json:"name"`
+	BaseURL              *string `json:"base_url"`
+	APIKey               *string `json:"api_key"`
+	MaxConcurrentRequests *int   `json:"max_concurrent_requests"`
+	QueueBypass          *bool  `json:"queue_bypass"`
+	MaxQueueWaitSeconds  *int   `json:"max_queue_wait_seconds"`
 }
 
-const upstreamColumns = `id, name, base_url, (api_key_encrypted IS NOT NULL), created_at`
+const upstreamColumns = `id, name, base_url, (api_key_encrypted IS NOT NULL),
+	max_concurrent_requests, queue_bypass, max_queue_wait_seconds, created_at`
 
 func (s *Server) listUpstreams(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(),
@@ -80,12 +90,22 @@ func (s *Server) createUpstream(w http.ResponseWriter, r *http.Request) {
 		apiKeyEncrypted = &enc
 	}
 
+	maxConcurrent := 0
+	if req.MaxConcurrentRequests != nil {
+		maxConcurrent = *req.MaxConcurrentRequests
+	}
+	queueBypass := false
+	if req.QueueBypass != nil {
+		queueBypass = *req.QueueBypass
+	}
+
 	var u upstreamServer
 	err := s.pool.QueryRow(r.Context(),
-		`INSERT INTO upstream_servers (name, base_url, api_key_encrypted)
-		 VALUES ($1, $2, $3) RETURNING `+upstreamColumns,
-		name, req.BaseURL, apiKeyEncrypted,
-	).Scan(&u.ID, &u.Name, &u.BaseURL, &u.HasAPIKey, &u.CreatedAt)
+		`INSERT INTO upstream_servers (name, base_url, api_key_encrypted, max_concurrent_requests, queue_bypass, max_queue_wait_seconds)
+		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING `+upstreamColumns,
+		name, req.BaseURL, apiKeyEncrypted, maxConcurrent, queueBypass, req.MaxQueueWaitSeconds,
+	).Scan(&u.ID, &u.Name, &u.BaseURL, &u.HasAPIKey,
+		&u.MaxConcurrentRequests, &u.QueueBypass, &u.MaxQueueWaitSeconds, &u.CreatedAt)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
@@ -102,7 +122,8 @@ func (s *Server) updateUpstream(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.Name == nil && req.BaseURL == nil && req.APIKey == nil {
+	if req.Name == nil && req.BaseURL == nil && req.APIKey == nil &&
+		req.MaxConcurrentRequests == nil && req.QueueBypass == nil && req.MaxQueueWaitSeconds == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no fields to update"})
 		return
 	}
@@ -140,6 +161,15 @@ func (s *Server) updateUpstream(w http.ResponseWriter, r *http.Request) {
 			add("api_key_encrypted", enc)
 		}
 	}
+	if req.MaxConcurrentRequests != nil {
+		add("max_concurrent_requests", *req.MaxConcurrentRequests)
+	}
+	if req.QueueBypass != nil {
+		add("queue_bypass", *req.QueueBypass)
+	}
+	if req.MaxQueueWaitSeconds != nil {
+		add("max_queue_wait_seconds", *req.MaxQueueWaitSeconds)
+	}
 
 	args = append(args, id)
 	query := `UPDATE upstream_servers SET ` + strings.Join(sets, ", ") +
@@ -147,7 +177,8 @@ func (s *Server) updateUpstream(w http.ResponseWriter, r *http.Request) {
 
 	var u upstreamServer
 	err := s.pool.QueryRow(r.Context(), query, args...).Scan(
-		&u.ID, &u.Name, &u.BaseURL, &u.HasAPIKey, &u.CreatedAt)
+		&u.ID, &u.Name, &u.BaseURL, &u.HasAPIKey,
+		&u.MaxConcurrentRequests, &u.QueueBypass, &u.MaxQueueWaitSeconds, &u.CreatedAt)
 	if err == pgx.ErrNoRows {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "upstream not found"})
 		return
@@ -156,6 +187,12 @@ func (s *Server) updateUpstream(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+
+	// Refresh QoS dispatcher settings.
+	if s.qos != nil {
+		s.qos.refreshSettings(r.Context(), u.ID)
+	}
+
 	writeJSON(w, http.StatusOK, u)
 }
 
@@ -182,7 +219,8 @@ func collectUpstreams(rows pgx.Rows) ([]upstreamServer, error) {
 	upstreams := []upstreamServer{}
 	for rows.Next() {
 		var u upstreamServer
-		if err := rows.Scan(&u.ID, &u.Name, &u.BaseURL, &u.HasAPIKey, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Name, &u.BaseURL, &u.HasAPIKey,
+			&u.MaxConcurrentRequests, &u.QueueBypass, &u.MaxQueueWaitSeconds, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 		upstreams = append(upstreams, u)
