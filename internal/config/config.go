@@ -19,6 +19,11 @@ type Config struct {
 	// EncryptionKey encrypts secrets at rest (upstream API keys, virtual
 	// keys). Resolved from MLLM_ENCRYPTION_KEY or a generated key file.
 	EncryptionKey []byte
+	// License is the enterprise license string (MLLM_LICENSE), if any.
+	License string
+	// LicenseFile is a path to a file containing the license string
+	// (MLLM_LICENSE_FILE), if any.
+	LicenseFile string
 }
 
 // Load reads configuration from environment variables, falling back to
@@ -37,6 +42,8 @@ func Load() (Config, error) {
 		AdminPassword: getEnv("MLLM_ADMIN_PASSWORD", ""),
 		CookieSecure:  getEnvBool("MLLM_COOKIE_SECURE", false),
 		EncryptionKey: encryptionKey,
+		License:       getEnv("MLLM_LICENSE", ""),
+		LicenseFile:   getEnv("MLLM_LICENSE_FILE", ""),
 	}, nil
 }
 

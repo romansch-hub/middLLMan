@@ -39,6 +39,20 @@ func main() {
 		log.Fatalf("bootstrap admin: %v", err)
 	}
 
+	// Log license status at startup.
+	if st := server.LoadStatus(cfg.License, cfg.LicenseFile); st.Loaded {
+		if st.Valid {
+			log.Printf("license: %s edition, customer %q, expires %s (grace: %v)",
+				st.Edition, st.Customer, st.ExpiresAt.Format("2006-01-02"), st.InGrace)
+		} else {
+			log.Printf("license: loaded but invalid/expired (customer %q)", st.Customer)
+		}
+	} else if st.Error != "" {
+		log.Printf("license: %s", st.Error)
+	} else {
+		log.Printf("license: none (OSS mode)")
+	}
+
 	srv := &http.Server{Addr: cfg.Addr, Handler: server.New(pool, cfg)}
 
 	errCh := make(chan error, 1)
