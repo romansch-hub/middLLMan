@@ -22,6 +22,8 @@ type virtualKey struct {
 	Label            string     `json:"label"`
 	TeamID           *int64     `json:"team_id"`
 	TeamName         *string    `json:"team_name"`
+	UserID           *int64     `json:"user_id"`
+	UserEmail        *string    `json:"user_email"`
 	UpstreamServerID int64      `json:"upstream_server_id"`
 	UpstreamName     string     `json:"upstream_name"`
 	CreatedAt        time.Time  `json:"created_at"`
@@ -33,14 +35,16 @@ type virtualKey struct {
 type createKeyRequest struct {
 	Label            string `json:"label"`
 	TeamID           *int64 `json:"team_id"`
+	UserID           *int64 `json:"user_id"`
 	UpstreamServerID int64  `json:"upstream_server_id"`
 }
 
-const keyColumns = `k.id, k.label, k.team_id, t.name, k.upstream_server_id, u.name,
-	k.created_at, k.revoked_at`
+const keyColumns = `k.id, k.label, k.team_id, t.name, k.user_id, usr.email,
+	k.upstream_server_id, u.name, k.created_at, k.revoked_at`
 
 const keyJoins = `FROM virtual_keys k
 	LEFT JOIN teams t ON t.id = k.team_id
+	LEFT JOIN users usr ON usr.id = k.user_id
 	JOIN upstream_servers u ON u.id = k.upstream_server_id`
 
 // listKeys returns all virtual keys with their team and upstream names.
@@ -56,7 +60,8 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var k virtualKey
 		if err := rows.Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
-			&k.UpstreamServerID, &k.UpstreamName, &k.CreatedAt, &k.RevokedAt); err != nil {
+			&k.UserID, &k.UserEmail, &k.UpstreamServerID, &k.UpstreamName,
+			&k.CreatedAt, &k.RevokedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
@@ -69,8 +74,8 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, keys)
 }
 
-// createKey generates a new virtual key for a team (OSS) and returns it with
-// the plaintext key — shown only once.
+// createKey generates a new virtual key for a team (OSS) or a user (enterprise)
+// and returns it with the plaintext key — shown only once.
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	var req createKeyRequest
 	if !decodeJSON(w, r, &req) {
@@ -81,23 +86,48 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label is required"})
 		return
 	}
-	// OSS: team-shared keys only. A team is required.
-	if req.TeamID == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "team_id is required (personal keys are an enterprise feature)"})
+
+	// Exactly one of team_id / user_id must be set.
+	if (req.TeamID == nil) == (req.UserID == nil) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "exactly one of team_id or user_id is required"})
 		return
 	}
 
-	// Verify the team exists.
-	var teamName string
-	err := s.pool.QueryRow(r.Context(), `SELECT name FROM teams WHERE id = $1`, *req.TeamID).Scan(&teamName)
-	if err == pgx.ErrNoRows {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "team not found"})
-		return
+	// Personal (user-specific) keys are an enterprise feature.
+	if req.UserID != nil {
+		st := s.loadLicenseStatus()
+		if !st.HasFeature("personal_keys") {
+			writeJSON(w, http.StatusPaymentRequired, map[string]string{
+				"error":   "personal keys require an enterprise license",
+				"feature": "personal_keys",
+			})
+			return
+		}
+	}
+
+	var err error
+	if req.TeamID != nil {
+		// Verify the team exists.
+		var teamName string
+		err = s.pool.QueryRow(r.Context(), `SELECT name FROM teams WHERE id = $1`, *req.TeamID).Scan(&teamName)
+		if err == pgx.ErrNoRows {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "team not found"})
+			return
+		}
+	} else {
+		// Verify the user exists.
+		var userEmail string
+		err = s.pool.QueryRow(r.Context(), `SELECT email FROM users WHERE id = $1`, *req.UserID).Scan(&userEmail)
+		if err == pgx.ErrNoRows {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "user not found"})
+			return
+		}
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+
 	// Verify the upstream exists.
 	var upstreamName string
 	err = s.pool.QueryRow(r.Context(), `SELECT name FROM upstream_servers WHERE id = $1`, req.UpstreamServerID).Scan(&upstreamName)
@@ -124,9 +154,9 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 
 	var id int64
 	err = s.pool.QueryRow(r.Context(),
-		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id)
-		 VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-		encrypted, keyHash, label, req.UpstreamServerID, *req.TeamID,
+		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id, user_id)
+		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+		encrypted, keyHash, label, req.UpstreamServerID, req.TeamID, req.UserID,
 	).Scan(&id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -167,13 +197,14 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, k)
 }
 
-// getKey loads one virtual key with its team and upstream names.
+// getKey loads one virtual key with its team/user and upstream names.
 func (s *Server) getKey(ctx context.Context, id int64) (*virtualKey, error) {
 	var k virtualKey
 	err := s.pool.QueryRow(ctx,
 		`SELECT `+keyColumns+` `+keyJoins+` WHERE k.id = $1`, id,
 	).Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
-		&k.UpstreamServerID, &k.UpstreamName, &k.CreatedAt, &k.RevokedAt)
+		&k.UserID, &k.UserEmail, &k.UpstreamServerID, &k.UpstreamName,
+		&k.CreatedAt, &k.RevokedAt)
 	if err != nil {
 		return nil, err
 	}
