@@ -7,6 +7,9 @@ const navItems = [
   { to: "/app/teams", label: "Teams" },
   { to: "/app/keys", label: "Keys" },
   { to: "/app/invitations", label: "Invitations" },
+  { to: "/app/budgets", label: "Budgets" },
+  { to: "/app/usage", label: "Usage & QoS" },
+  { to: "/app/sso", label: "SSO" },
 ];
 
 export default function DashboardLayout() {

@@ -23,6 +23,9 @@ export default function Landing() {
           middLLMan
         </span>
         <div className="flex items-center gap-4">
+          <a href="/login/sso" className="text-sm text-slate-400 hover:text-white">
+            SSO
+          </a>
           <Link to="/user-login" className="text-sm text-slate-400 hover:text-white">
             Sign in
           </Link>

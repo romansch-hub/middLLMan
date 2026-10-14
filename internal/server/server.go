@@ -40,6 +40,8 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.Handle("POST /api/admin/invitations", s.requireAdmin(http.HandlerFunc(s.createInvitation)))
 	mux.Handle("DELETE /api/admin/invitations/{id}", s.requireAdmin(http.HandlerFunc(s.deleteInvitation)))
 
+	mux.Handle("GET /api/admin/users", s.requireAdmin(http.HandlerFunc(s.listUsers)))
+
 	mux.Handle("GET /api/admin/license", s.requireAdmin(http.HandlerFunc(s.licenseStatus)))
 
 	// Budgets, usage, QoS (admin).

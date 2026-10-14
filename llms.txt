@@ -1,52 +1,92 @@
 # middLLMan
 
-> A self-hosted middleman between AI inference servers and your users: an AI inference proxy with virtual API keys, teams, and invite-based onboarding.
+> A self-hosted middleman between AI inference servers and your users: an AI inference proxy with virtual API keys, teams, invite-based onboarding, token metering, budgets, and fair-share QoS queueing.
 
 middLLMan is a self-hosted AI inference proxy with API key management, written
-in Go with a React SPA frontend and PostgreSQL storage. An administrator
-registers upstream inference servers (URL + optional API key), issues virtual
-keys to teams or individuals, and invites users by link. Users log in, retrieve
-their virtual key, and call any OpenAI-compatible endpoint through middLLMan;
-the real upstream API key never leaves the server. The project uses an
-open-core model: an OSS edition and an Enterprise edition (Entra ID SSO,
-personal user-specific keys) unlocked by a signed license. v1 is in active
-development (milestone 1, the scaffold, is complete).
+in Go (stdlib net/http + pgx/v5) with a React SPA frontend and PostgreSQL
+storage. An administrator registers upstream inference servers (URL + optional
+API key), issues virtual keys to teams or individuals, and invites users by
+link. Users log in, retrieve their virtual key, and call any OpenAI-compatible
+endpoint through middLLMan with streaming (SSE) pass-through; the real
+upstream API key never leaves the server. Token usage is metered per request
+and attributed to the key's owner. Budgets and SLURM-style fair-share priority
+queues ensure over-budget owners are deprioritized, never excluded. The
+project uses an open-core model: an OSS edition and an Enterprise edition
+(Entra ID SSO, personal user-specific keys) unlocked by an Ed25519-signed
+license. v1 is complete (all 13 milestones done).
 
 ## Docs
 
-- [README.md](README.md): Project overview, features, how it works, quick start, configuration, architecture, and development setup
-- [docs/plan.md](docs/plan.md): Full v1 plan — decisions, data model, core flows, HTTP API surface, security notes, and milestones
+- [README.md](README.md): Project overview, features, how it works, quick start (dev + production Docker), configuration, architecture, and development setup
+- [docs/plan.md](docs/plan.md): Full v1 plan — decisions, data model, core flows, HTTP API surface, QoS/budgets design, security notes, and milestones
 
 ## Source
 
-- [cmd/server/main.go](cmd/server/main.go): Entrypoint — loads config, connects to PostgreSQL, runs migrations, serves HTTP with graceful shutdown
-- [internal/config/config.go](internal/config/config.go): Environment configuration with best-effort .env loading
+- [cmd/server/main.go](cmd/server/main.go): Entrypoint — loads config, connects to PostgreSQL, runs migrations, bootstraps admin, logs license status, serves HTTP with graceful shutdown
+- [cmd/licensor/main.go](cmd/licensor/main.go): Vendor tool — generates Ed25519 key pairs (`init`) and issues signed enterprise licenses (`issue`)
+- [cmd/mockupstream/main.go](cmd/mockupstream/main.go): Tiny test upstream server for manual proxy testing
+- [internal/config/config.go](internal/config/config.go): Environment configuration with best-effort .env loading (addr, database, admin credentials, encryption key, license)
 - [internal/db/db.go](internal/db/db.go): PostgreSQL connection pool (pgx/v5)
 - [internal/migrations/migrations.go](internal/migrations/migrations.go): Embedded SQL migration runner (transactional, tracked in schema_migrations)
-- [internal/migrations/sql/000001_init.sql](internal/migrations/sql/000001_init.sql): Initial database schema — admins, upstream_servers, teams, users, virtual_keys, invitations, sessions
-- [internal/server/server.go](internal/server/server.go): HTTP router — health endpoint, SPA serving, request logging
+- [internal/migrations/sql/000001_init.sql](internal/migrations/sql/000001_init.sql): Initial schema — admins, upstream_servers, teams, users, virtual_keys, invitations, sessions
+- [internal/migrations/sql/000002_key_hash.sql](internal/migrations/sql/000002_key_hash.sql): Adds key_hash to virtual_keys for O(1) proxy lookup
+- [internal/migrations/sql/000003_oidc.sql](internal/migrations/sql/000003_oidc.sql): OIDC settings + team_group_mappings (enterprise SSO)
+- [internal/migrations/sql/000004_usage_events.sql](internal/migrations/sql/000004_usage_events.sql): Token metering — usage_events table with owner/upstream/key indexes
+- [internal/migrations/sql/000005_budgets_qos.sql](internal/migrations/sql/000005_budgets_qos.sql): Budgets table + upstream QoS columns (max_concurrent_requests, queue_bypass, max_queue_wait_seconds)
+- [internal/server/server.go](internal/server/server.go): HTTP router — health, admin CRUD, user auth, SSO, proxy, embedded SPA
+- [internal/server/admin.go](internal/server/admin.go): Admin login/logout/me, session cookie helpers, requireAdmin middleware
+- [internal/server/upstreams.go](internal/server/upstreams.go): Upstream server CRUD with encrypted API keys and QoS settings
+- [internal/server/teams.go](internal/server/teams.go): Team CRUD
+- [internal/server/keys.go](internal/server/keys.go): Virtual key CRUD (team-shared + personal), key generation, SHA-256 hashing
+- [internal/server/invitations.go](internal/server/invitations.go): Invitation CRUD + redeem flow
+- [internal/server/users.go](internal/server/users.go): User login/logout/me, /me/keys endpoint
+- [internal/server/proxy.go](internal/server/proxy.go): OpenAI-compatible proxy — Bearer auth, upstream forwarding, SSE streaming, token metering, QoS queueing
+- [internal/server/metering.go](internal/server/metering.go): Token usage recording, SSE-aware parsing, prompt/completion estimation
+- [internal/server/qos.go](internal/server/qos.go): QoS dispatcher — per-upstream priority queues, fair-share weights with aging, concurrency limiting
+- [internal/server/budgets.go](internal/server/budgets.go): Budget CRUD, hard cap (429 + Retry-After), usage stats, QoS dashboard
+- [internal/server/license.go](internal/server/license.go): License status loading, admin endpoint, requireFeature gate (402)
+- [internal/server/sso.go](internal/server/sso.go): Entra ID SSO — login redirect, callback, ID token validation, JIT user provisioning
+- [internal/server/sso_admin.go](internal/server/sso_admin.go): Admin CRUD for OIDC settings and group-to-team mappings
+- [internal/auth/](internal/auth/): Argon2id password hashing, session management (SHA-256 token hashing, server-side expiry)
+- [internal/crypto/](internal/crypto/): AES-GCM encryption for secrets at rest, key loading/generation
+- [internal/license/](internal/license/): Ed25519 license signing/verification, canonical JSON, grace period, feature gates
+- [internal/oidc/](internal/oidc/): Stdlib-only OIDC client — discovery, PKCE authorization code flow, RS256 JWT validation via JWKS
 - [internal/web/web.go](internal/web/web.go): Embedded SPA handler with fallback to index.html for client-side routes
-- [internal/web/dist/index.html](internal/web/dist/index.html): Placeholder page until the React SPA lands (milestone 3)
 
 ## Frontend
 
-- [web/package.json](web/package.json): SPA dependencies and scripts (React, Vite, Tailwind)
+- [web/package.json](web/package.json): SPA dependencies and scripts (React 19, Vite, Tailwind, React Router)
 - [web/vite.config.ts](web/vite.config.ts): Vite config — builds into internal/web/dist, dev proxy for /api
-- [web/src/main.tsx](web/src/main.tsx): SPA entrypoint — router + auth provider
-- [web/src/App.tsx](web/src/App.tsx): Routes — landing, login, protected /app dashboard
+- [web/src/main.tsx](web/src/main.tsx): SPA entrypoint — router + auth providers
+- [web/src/App.tsx](web/src/App.tsx): Routes — landing, login, invite redeem, user login, /me, protected /app dashboard
 - [web/src/lib/auth.tsx](web/src/lib/auth.tsx): Admin auth context (session check, login, logout)
-- [web/src/pages/Landing.tsx](web/src/pages/Landing.tsx): Public landing page
+- [web/src/lib/userAuth.tsx](web/src/lib/userAuth.tsx): End-user auth context
+- [web/src/lib/admin.ts](web/src/lib/admin.ts): Admin API client (upstreams, teams, keys, invitations)
+- [web/src/lib/user.ts](web/src/lib/user.ts): User API client (login, me, keys)
+- [web/src/lib/api.ts](web/src/lib/api.ts): Shared fetch wrapper with credentials
+- [web/src/pages/Landing.tsx](web/src/pages/Landing.tsx): Public landing page (admin login, redeem invite, SSO login)
 - [web/src/pages/Login.tsx](web/src/pages/Login.tsx): Admin login page
+- [web/src/pages/UserLogin.tsx](web/src/pages/UserLogin.tsx): End-user login page
+- [web/src/pages/Invite.tsx](web/src/pages/Invite.tsx): Invitation redeem — set password, retrieve keys
+- [web/src/pages/Me.tsx](web/src/pages/Me.tsx): End-user view — virtual keys with copy button
+- [web/src/pages/Overview.tsx](web/src/pages/Overview.tsx): Admin dashboard overview
+- [web/src/pages/Upstreams.tsx](web/src/pages/Upstreams.tsx): Upstream server management (with QoS settings)
+- [web/src/pages/Teams.tsx](web/src/pages/Teams.tsx): Team management
+- [web/src/pages/Keys.tsx](web/src/pages/Keys.tsx): Virtual key management (team + personal)
+- [web/src/pages/Invitations.tsx](web/src/pages/Invitations.tsx): Invitation management
 - [web/src/components/DashboardLayout.tsx](web/src/components/DashboardLayout.tsx): Admin dashboard shell (nav, logout)
 
 ## Configuration
 
-- [.env.example](.env.example): Environment variables — listen address, database URL, initial admin credentials, encryption key
-- [docker-compose.yml](docker-compose.yml): Development setup — PostgreSQL 16 plus the app via `go run`
+- [.env.example](.env.example): Environment variables — listen address, database URL, admin credentials, cookie secure, encryption key, enterprise license
+- [docker-compose.yml](docker-compose.yml): Development setup — PostgreSQL 16 plus the app via `go run` with module cache volume
+- [docker-compose.prod.yml](docker-compose.prod.yml): Production setup — multi-stage Docker build with distroless runtime
+- [Dockerfile](Dockerfile): Multi-stage build — Node SPA build → Go binary (CGO_ENABLED=0) → distroless static image (nonroot)
+- [.dockerignore](.dockerignore): Excludes .git, node_modules, .env, encryption key from build context
 - [go.mod](go.mod): Go module definition and dependencies
 
 ## Optional
 
 - [LICENSE](LICENSE): Apache License 2.0 (full text)
 - [NOTICE](NOTICE): Copyright and attribution notice
-- [.gitignore](.gitignore): Ignored files (.env, build artifacts)
+- [.gitignore](.gitignore): Ignored files (.env, build artifacts, encryption key)

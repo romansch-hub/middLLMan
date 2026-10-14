@@ -4,7 +4,9 @@ import {
   listKeys,
   listTeams,
   listUpstreams,
+  listUsers,
   revokeKey,
+  type AdminUser,
   type Team,
   type Upstream,
   type VirtualKey,
@@ -27,13 +29,16 @@ function formatDate(iso: string): string {
 export default function Keys() {
   const [keys, setKeys] = useState<VirtualKey[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
+  const [users, setUsers] = useState<AdminUser[]>([]);
   const [upstreams, setUpstreams] = useState<Upstream[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [showForm, setShowForm] = useState(false);
   const [label, setLabel] = useState("");
+  const [scope, setScope] = useState<"team" | "user">("team");
   const [teamID, setTeamID] = useState<string>("");
+  const [userID, setUserID] = useState<string>("");
   const [upstreamID, setUpstreamID] = useState<string>("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -44,9 +49,15 @@ export default function Keys() {
   const load = async () => {
     setError(null);
     try {
-      const [k, t, u] = await Promise.all([listKeys(), listTeams(), listUpstreams()]);
+      const [k, t, usr, u] = await Promise.all([
+        listKeys(),
+        listTeams(),
+        listUsers(),
+        listUpstreams(),
+      ]);
       setKeys(k);
       setTeams(t);
+      setUsers(usr);
       setUpstreams(u);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load keys.");
@@ -62,7 +73,9 @@ export default function Keys() {
   const resetForm = () => {
     setShowForm(false);
     setLabel("");
+    setScope("team");
     setTeamID("");
+    setUserID("");
     setUpstreamID("");
   };
 
@@ -71,11 +84,21 @@ export default function Keys() {
     setError(null);
     setSubmitting(true);
     try {
-      const created = await createKey({
+      const input: {
+        label: string;
+        team_id?: number;
+        user_id?: number;
+        upstream_server_id: number;
+      } = {
         label,
-        team_id: Number(teamID),
         upstream_server_id: Number(upstreamID),
-      });
+      };
+      if (scope === "team") {
+        input.team_id = Number(teamID);
+      } else {
+        input.user_id = Number(userID);
+      }
+      const created = await createKey(input);
       setCreatedKey(created);
       setCopied(false);
       resetForm();
@@ -106,8 +129,16 @@ export default function Keys() {
     setCopied(true);
   };
 
-  const teamName = (id: number | null) =>
-    id === null ? "—" : teams.find((t) => t.id === id)?.name ?? `#${id}`;
+  const ownerLabel = (k: VirtualKey): string => {
+    if (k.team_id !== null) {
+      return teams.find((t) => t.id === k.team_id)?.name ?? `Team #${k.team_id}`;
+    }
+    if (k.user_email) return k.user_email;
+    if (k.user_id !== null) {
+      return users.find((u) => u.id === k.user_id)?.email ?? `User #${k.user_id}`;
+    }
+    return "—";
+  };
   const upstreamName = (id: number) =>
     upstreams.find((u) => u.id === id)?.name ?? `#${id}`;
 
@@ -119,7 +150,8 @@ export default function Keys() {
             Virtual keys
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Team-shared keys. The plaintext is shown only once, at creation.
+            Team-shared and personal keys. The plaintext is shown only once, at
+            creation.
           </p>
         </div>
         {!showForm && !createdKey && (
@@ -173,7 +205,7 @@ export default function Keys() {
           className="mt-6 rounded-xl border border-white/10 bg-white/[0.03] p-6"
         >
           <h2 className="text-sm font-medium text-white">New virtual key</h2>
-          <div className="mt-4 grid gap-4 sm:grid-cols-3">
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
             <label className="block text-sm text-slate-400">
               Label
               <input
@@ -186,21 +218,55 @@ export default function Keys() {
               />
             </label>
             <label className="block text-sm text-slate-400">
-              Team
+              Scope
               <select
-                required
-                value={teamID}
-                onChange={(e) => setTeamID(e.target.value)}
+                value={scope}
+                onChange={(e) => {
+                  setScope(e.target.value as "team" | "user");
+                  setTeamID("");
+                  setUserID("");
+                }}
                 className={inputClass}
               >
-                <option value="">Select a team…</option>
-                {teams.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
+                <option value="team">Team-shared</option>
+                <option value="user">Personal (user)</option>
               </select>
             </label>
+            {scope === "team" ? (
+              <label className="block text-sm text-slate-400">
+                Team
+                <select
+                  required
+                  value={teamID}
+                  onChange={(e) => setTeamID(e.target.value)}
+                  className={inputClass}
+                >
+                  <option value="">Select a team…</option>
+                  {teams.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <label className="block text-sm text-slate-400">
+                User
+                <select
+                  required
+                  value={userID}
+                  onChange={(e) => setUserID(e.target.value)}
+                  className={inputClass}
+                >
+                  <option value="">Select a user…</option>
+                  {users.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.email}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <label className="block text-sm text-slate-400">
               Upstream server
               <select
@@ -218,6 +284,12 @@ export default function Keys() {
               </select>
             </label>
           </div>
+          {scope === "user" && (
+            <p className="mt-3 text-xs text-slate-500">
+              Personal keys are an enterprise feature and require a valid
+              license.
+            </p>
+          )}
           <div className="mt-6 flex gap-3">
             <button type="submit" disabled={submitting} className={buttonClass}>
               {submitting ? "Creating…" : "Create key"}
@@ -238,7 +310,8 @@ export default function Keys() {
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
               <th className="px-4 py-3 font-medium">Label</th>
-              <th className="px-4 py-3 font-medium">Team</th>
+              <th className="px-4 py-3 font-medium">Scope</th>
+              <th className="px-4 py-3 font-medium">Owner</th>
               <th className="px-4 py-3 font-medium">Upstream</th>
               <th className="px-4 py-3 font-medium">Created</th>
               <th className="px-4 py-3 font-medium">Status</th>
@@ -248,13 +321,13 @@ export default function Keys() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
                   Loading…
                 </td>
               </tr>
             ) : keys.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
                   No virtual keys yet.
                 </td>
               </tr>
@@ -262,9 +335,14 @@ export default function Keys() {
               keys.map((k) => (
                 <tr key={k.id} className="border-b border-white/5 last:border-0">
                   <td className="px-4 py-3 text-white">{k.label}</td>
-                  <td className="px-4 py-3 text-slate-300">
-                    {teamName(k.team_id)}
+                  <td className="px-4 py-3">
+                    {k.team_id !== null ? (
+                      <span className="text-slate-400">Team</span>
+                    ) : (
+                      <span className="text-indigo-400">Personal</span>
+                    )}
                   </td>
+                  <td className="px-4 py-3 text-slate-300">{ownerLabel(k)}</td>
                   <td className="px-4 py-3 text-slate-300">
                     {upstreamName(k.upstream_server_id)}
                   </td>

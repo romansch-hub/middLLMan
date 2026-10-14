@@ -6,6 +6,9 @@ import Upstreams from "./pages/Upstreams";
 import Teams from "./pages/Teams";
 import Keys from "./pages/Keys";
 import Invitations from "./pages/Invitations";
+import Budgets from "./pages/Budgets";
+import QoS from "./pages/QoS";
+import SSO from "./pages/SSO";
 import Invite from "./pages/Invite";
 import Me from "./pages/Me";
 import UserLogin from "./pages/UserLogin";
@@ -35,6 +38,9 @@ export default function App() {
         <Route path="teams" element={<Teams />} />
         <Route path="keys" element={<Keys />} />
         <Route path="invitations" element={<Invitations />} />
+        <Route path="budgets" element={<Budgets />} />
+        <Route path="usage" element={<QoS />} />
+        <Route path="sso" element={<SSO />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>

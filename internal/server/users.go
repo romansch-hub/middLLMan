@@ -172,6 +172,48 @@ func (s *Server) myKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, keys)
 }
 
+// adminUser is the admin API view of a user.
+type adminUser struct {
+	ID        int64     `json:"id"`
+	Email     string    `json:"email"`
+	TeamID    *int64    `json:"team_id"`
+	TeamName  *string   `json:"team_name"`
+	KeyCount  int       `json:"key_count"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// listUsers returns all users with their team and personal key count. Used by
+// the admin UI for personal keys and user budgets.
+func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(),
+		`SELECT u.id, u.email, u.team_id, t.name,
+		        (SELECT count(*) FROM virtual_keys k
+		          WHERE k.user_id = u.id AND k.revoked_at IS NULL),
+		        u.created_at
+		 FROM users u LEFT JOIN teams t ON t.id = u.team_id
+		 ORDER BY u.id`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	defer rows.Close()
+
+	users := []adminUser{}
+	for rows.Next() {
+		var u adminUser
+		if err := rows.Scan(&u.ID, &u.Email, &u.TeamID, &u.TeamName, &u.KeyCount, &u.CreatedAt); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		users = append(users, u)
+	}
+	if err := rows.Err(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
 // requireUser authenticates the session cookie and loads the user ID into the
 // request context.
 func (s *Server) requireUser(next http.Handler) http.Handler {

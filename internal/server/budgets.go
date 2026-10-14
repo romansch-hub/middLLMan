@@ -13,11 +13,10 @@ func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(),
 		`SELECT b.id, b.owner_type, b.owner_id, b.tokens_limit, b.period,
 		        b.hard_cap_tokens, b.priority_multiplier, b.created_at,
-		        COALESCE(t.name, u.email, ''), u2.email
+		        t.name, u.email
 		 FROM budgets b
 		 LEFT JOIN teams t ON b.owner_type = 'team' AND t.id = b.owner_id
 		 LEFT JOIN users u ON b.owner_type = 'user' AND u.id = b.owner_id
-		 LEFT JOIN users u2 ON b.owner_type = 'team' AND u2.id IS NULL
 		 ORDER BY b.owner_type, b.owner_id`)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -28,19 +27,17 @@ func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 	budgets := []budget{}
 	for rows.Next() {
 		var b budget
-		var teamName, userEmail1, userEmail2 *string
+		var teamName, userEmail *string
 		if err := rows.Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
 			&b.HardCapTokens, &b.PriorityMultiplier, &b.CreatedAt,
-			&teamName, &userEmail1, &userEmail2); err != nil {
+			&teamName, &userEmail); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
 		if teamName != nil {
 			b.OwnerName = *teamName
-		} else if userEmail1 != nil {
-			b.OwnerName = *userEmail1
-		} else if userEmail2 != nil {
-			b.OwnerName = *userEmail2
+		} else if userEmail != nil {
+			b.OwnerName = *userEmail
 		}
 
 		// Add consumption stats.

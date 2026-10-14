@@ -32,6 +32,9 @@ export default function Upstreams() {
   const [name, setName] = useState("");
   const [baseURL, setBaseURL] = useState("");
   const [apiKey, setAPIKey] = useState("");
+  const [maxConcurrent, setMaxConcurrent] = useState("");
+  const [queueBypass, setQueueBypass] = useState(false);
+  const [maxQueueWait, setMaxQueueWait] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const load = async () => {
@@ -55,6 +58,9 @@ export default function Upstreams() {
     setName("");
     setBaseURL("");
     setAPIKey("");
+    setMaxConcurrent("");
+    setQueueBypass(false);
+    setMaxQueueWait("");
   };
 
   const startEdit = (u: Upstream) => {
@@ -63,6 +69,13 @@ export default function Upstreams() {
     setName(u.name);
     setBaseURL(u.base_url);
     setAPIKey("");
+    setMaxConcurrent(
+      u.max_concurrent_requests > 0 ? String(u.max_concurrent_requests) : "",
+    );
+    setQueueBypass(u.queue_bypass);
+    setMaxQueueWait(
+      u.max_queue_wait_seconds != null ? String(u.max_queue_wait_seconds) : "",
+    );
     setError(null);
   };
 
@@ -71,12 +84,32 @@ export default function Upstreams() {
     setError(null);
     setSubmitting(true);
     try {
+      const qos: {
+        max_concurrent_requests?: number;
+        queue_bypass?: boolean;
+        max_queue_wait_seconds?: number;
+      } = {};
+      if (maxConcurrent !== "") {
+        qos.max_concurrent_requests = Number(maxConcurrent);
+      }
+      if (queueBypass) qos.queue_bypass = true;
+      if (maxQueueWait !== "") {
+        qos.max_queue_wait_seconds = Number(maxQueueWait);
+      }
       if (editing) {
         // An empty API key field keeps the stored key; the backend only
         // replaces it when a non-empty value is sent.
-        const patch: { name: string; base_url: string; api_key?: string } = {
+        const patch: {
+          name: string;
+          base_url: string;
+          api_key?: string;
+          max_concurrent_requests?: number;
+          queue_bypass?: boolean;
+          max_queue_wait_seconds?: number | null;
+        } = {
           name,
           base_url: baseURL,
+          ...qos,
         };
         if (apiKey !== "") patch.api_key = apiKey;
         await updateUpstream(editing.id, patch);
@@ -85,6 +118,7 @@ export default function Upstreams() {
           name,
           base_url: baseURL,
           api_key: apiKey || undefined,
+          ...qos,
         });
       }
       resetForm();
@@ -184,6 +218,39 @@ export default function Upstreams() {
               className={inputClass}
             />
           </label>
+          <div className="mt-4 grid gap-4 sm:grid-cols-3">
+            <label className="block text-sm text-slate-400">
+              Max concurrent requests
+              <input
+                type="number"
+                min={0}
+                placeholder="Unlimited"
+                value={maxConcurrent}
+                onChange={(e) => setMaxConcurrent(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="block text-sm text-slate-400">
+              Max queue wait (seconds)
+              <input
+                type="number"
+                min={0}
+                placeholder="No limit"
+                value={maxQueueWait}
+                onChange={(e) => setMaxQueueWait(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="flex items-end gap-2 pb-2 text-sm text-slate-400">
+              <input
+                type="checkbox"
+                checked={queueBypass}
+                onChange={(e) => setQueueBypass(e.target.checked)}
+                className="h-4 w-4 rounded border-white/10 bg-[#0f1115] accent-indigo-500"
+              />
+              Bypass queue (no concurrency limit)
+            </label>
+          </div>
           <div className="mt-6 flex gap-3">
             <button type="submit" disabled={submitting} className={buttonClass}>
               {submitting
@@ -210,6 +277,8 @@ export default function Upstreams() {
               <th className="px-4 py-3 font-medium">Name</th>
               <th className="px-4 py-3 font-medium">Base URL</th>
               <th className="px-4 py-3 font-medium">API key</th>
+              <th className="px-4 py-3 font-medium">Max concurrent</th>
+              <th className="px-4 py-3 font-medium">Queue</th>
               <th className="px-4 py-3 font-medium">Created</th>
               <th className="px-4 py-3 font-medium text-right">Actions</th>
             </tr>
@@ -217,13 +286,13 @@ export default function Upstreams() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
                   Loading…
                 </td>
               </tr>
             ) : upstreams.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
                   No upstream servers yet.
                 </td>
               </tr>
@@ -234,6 +303,22 @@ export default function Upstreams() {
                   <td className="px-4 py-3 text-slate-300">{u.base_url}</td>
                   <td className="px-4 py-3 text-slate-300">
                     {u.has_api_key ? "Set" : "—"}
+                  </td>
+                  <td className="px-4 py-3 text-slate-300">
+                    {u.max_concurrent_requests > 0
+                      ? u.max_concurrent_requests
+                      : "∞"}
+                  </td>
+                  <td className="px-4 py-3">
+                    {u.queue_bypass ? (
+                      <span className="text-indigo-400">Bypass</span>
+                    ) : u.max_queue_wait_seconds != null ? (
+                      <span className="text-slate-400">
+                        {u.max_queue_wait_seconds}s max wait
+                      </span>
+                    ) : (
+                      <span className="text-emerald-400">Fair-share</span>
+                    )}
                   </td>
                   <td className="px-4 py-3 text-slate-400">
                     {formatDate(u.created_at)}

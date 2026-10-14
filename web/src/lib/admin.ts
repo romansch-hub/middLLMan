@@ -5,6 +5,9 @@ export type Upstream = {
   name: string;
   base_url: string;
   has_api_key: boolean;
+  max_concurrent_requests: number;
+  queue_bypass: boolean;
+  max_queue_wait_seconds: number | null;
   created_at: string;
 };
 
@@ -40,6 +43,9 @@ export async function createUpstream(input: {
   name: string;
   base_url: string;
   api_key?: string;
+  max_concurrent_requests?: number;
+  queue_bypass?: boolean;
+  max_queue_wait_seconds?: number;
 }): Promise<Upstream> {
   return asJSON(
     await apiFetch("/api/admin/upstreams", {
@@ -51,7 +57,14 @@ export async function createUpstream(input: {
 
 export async function updateUpstream(
   id: number,
-  patch: { name?: string; base_url?: string; api_key?: string },
+  patch: {
+    name?: string;
+    base_url?: string;
+    api_key?: string;
+    max_concurrent_requests?: number;
+    queue_bypass?: boolean;
+    max_queue_wait_seconds?: number | null;
+  },
 ): Promise<Upstream> {
   return asJSON(
     await apiFetch(`/api/admin/upstreams/${id}`, {
@@ -98,11 +111,22 @@ export type VirtualKey = {
   label: string;
   team_id: number | null;
   team_name: string | null;
+  user_id: number | null;
+  user_email: string | null;
   upstream_server_id: number;
   upstream_name: string;
   created_at: string;
   revoked_at: string | null;
   key?: string;
+};
+
+export type AdminUser = {
+  id: number;
+  email: string;
+  team_id: number | null;
+  team_name: string | null;
+  key_count: number;
+  created_at: string;
 };
 
 export type Invitation = {
@@ -122,7 +146,8 @@ export async function listKeys(): Promise<VirtualKey[]> {
 
 export async function createKey(input: {
   label: string;
-  team_id: number;
+  team_id?: number;
+  user_id?: number;
   upstream_server_id: number;
 }): Promise<VirtualKey> {
   return asJSON(
@@ -161,4 +186,180 @@ export async function deleteInvitation(id: number): Promise<void> {
     method: "DELETE",
   });
   if (!r.ok) return unwrap(r);
+}
+
+export async function listUsers(): Promise<AdminUser[]> {
+  return asJSON(await apiFetch("/api/admin/users"));
+}
+
+// ── License ────────────────────────────────────────────────────────────
+
+export type LicenseStatus = {
+  loaded: boolean;
+  valid: boolean;
+  edition: string;
+  customer: string;
+  expires_at: string;
+  features: string[];
+  in_grace_period: boolean;
+  error?: string;
+};
+
+export async function getLicenseStatus(): Promise<LicenseStatus> {
+  return asJSON(await apiFetch("/api/admin/license"));
+}
+
+// ── SSO (enterprise) ───────────────────────────────────────────────────
+
+export type SSOSettings = {
+  tenant_id: string;
+  client_id: string;
+  has_client_secret: boolean;
+  redirect_url: string;
+  updated_at: string;
+};
+
+export type GroupMapping = {
+  id: number;
+  group_id: string;
+  team_id: number;
+  team_name: string;
+  created_at: string;
+};
+
+export async function getSSOSettings(): Promise<SSOSettings> {
+  return asJSON(await apiFetch("/api/admin/sso"));
+}
+
+export async function putSSOSettings(input: {
+  tenant_id: string;
+  client_id: string;
+  client_secret?: string;
+  redirect_url: string;
+}): Promise<SSOSettings> {
+  return asJSON(
+    await apiFetch("/api/admin/sso", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+export async function listGroupMappings(): Promise<GroupMapping[]> {
+  return asJSON(await apiFetch("/api/admin/sso/group-mappings"));
+}
+
+export async function createGroupMapping(input: {
+  group_id: string;
+  team_id: number;
+}): Promise<GroupMapping> {
+  return asJSON(
+    await apiFetch("/api/admin/sso/group-mappings", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+export async function deleteGroupMapping(id: number): Promise<void> {
+  const r = await apiFetch(`/api/admin/sso/group-mappings/${id}`, {
+    method: "DELETE",
+  });
+  if (!r.ok) return unwrap(r);
+}
+
+// ── Budgets ────────────────────────────────────────────────────────────
+
+export type Budget = {
+  id: number;
+  owner_type: "team" | "user";
+  owner_id: number;
+  owner_name?: string;
+  tokens_limit: number;
+  period: "monthly" | "daily";
+  hard_cap_tokens: number | null;
+  priority_multiplier: number;
+  created_at: string;
+  consumed?: number;
+  usage_ratio?: number;
+  current_weight?: number;
+};
+
+export async function listBudgets(): Promise<Budget[]> {
+  return asJSON(await apiFetch("/api/admin/budgets"));
+}
+
+export async function createBudget(input: {
+  owner_type: "team" | "user";
+  owner_id: number;
+  tokens_limit: number;
+  period: "monthly" | "daily";
+  hard_cap_tokens?: number;
+  priority_multiplier?: number;
+}): Promise<Budget> {
+  return asJSON(
+    await apiFetch("/api/admin/budgets", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+export async function deleteBudget(
+  ownerType: string,
+  ownerID: number,
+): Promise<void> {
+  const r = await apiFetch(
+    `/api/admin/budgets?owner_type=${ownerType}&owner_id=${ownerID}`,
+    { method: "DELETE" },
+  );
+  if (!r.ok) return unwrap(r);
+}
+
+// ── Usage + QoS dashboard ──────────────────────────────────────────────
+
+export type UsageEvent = {
+  id: number;
+  virtual_key_id: number;
+  owner_type: string;
+  owner_id: number;
+  upstream_server_id: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated: boolean;
+  created_at: string;
+};
+
+export async function listUsage(params?: {
+  owner_type?: string;
+  owner_id?: number;
+  from?: string;
+  to?: string;
+}): Promise<UsageEvent[]> {
+  const q = new URLSearchParams();
+  if (params?.owner_type) q.set("owner_type", params.owner_type);
+  if (params?.owner_id !== undefined) q.set("owner_id", String(params.owner_id));
+  if (params?.from) q.set("from", params.from);
+  if (params?.to) q.set("to", params.to);
+  const qs = q.toString();
+  return asJSON(await apiFetch(`/api/admin/usage${qs ? `?${qs}` : ""}`));
+}
+
+export type QoSUpstreamStatus = {
+  upstream_id: number;
+  name: string;
+  queue_depth: number;
+  in_flight: number;
+  max_concurrent: number;
+  queue_bypass: boolean;
+  max_queue_wait_seconds: number | null;
+};
+
+export type QoSStatus = {
+  upstreams: QoSUpstreamStatus[];
+};
+
+export async function getQoSStatus(): Promise<QoSStatus> {
+  return asJSON(await apiFetch("/api/admin/qos"));
 }
