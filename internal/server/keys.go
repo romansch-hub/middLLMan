@@ -1,0 +1,198 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/romansch-hub/middLLMan/internal/crypto"
+)
+
+// virtualKey is the admin API representation of a virtual key. The plaintext
+// key is only present in the create response (field Key).
+type virtualKey struct {
+	ID               int64      `json:"id"`
+	Label            string     `json:"label"`
+	TeamID           *int64     `json:"team_id"`
+	TeamName         *string    `json:"team_name"`
+	UpstreamServerID int64      `json:"upstream_server_id"`
+	UpstreamName     string     `json:"upstream_name"`
+	CreatedAt        time.Time  `json:"created_at"`
+	RevokedAt        *time.Time `json:"revoked_at"`
+	// Key holds the plaintext key; populated only on creation.
+	Key string `json:"key,omitempty"`
+}
+
+type createKeyRequest struct {
+	Label            string `json:"label"`
+	TeamID           *int64 `json:"team_id"`
+	UpstreamServerID int64  `json:"upstream_server_id"`
+}
+
+const keyColumns = `k.id, k.label, k.team_id, t.name, k.upstream_server_id, u.name,
+	k.created_at, k.revoked_at`
+
+const keyJoins = `FROM virtual_keys k
+	LEFT JOIN teams t ON t.id = k.team_id
+	JOIN upstream_servers u ON u.id = k.upstream_server_id`
+
+// listKeys returns all virtual keys with their team and upstream names.
+func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.pool.Query(r.Context(),
+		`SELECT `+keyColumns+` `+keyJoins+` ORDER BY k.id`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	defer rows.Close()
+	keys := []virtualKey{}
+	for rows.Next() {
+		var k virtualKey
+		if err := rows.Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
+			&k.UpstreamServerID, &k.UpstreamName, &k.CreatedAt, &k.RevokedAt); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, keys)
+}
+
+// createKey generates a new virtual key for a team (OSS) and returns it with
+// the plaintext key — shown only once.
+func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
+	var req createKeyRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label is required"})
+		return
+	}
+	// OSS: team-shared keys only. A team is required.
+	if req.TeamID == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "team_id is required (personal keys are an enterprise feature)"})
+		return
+	}
+
+	// Verify the team exists.
+	var teamName string
+	err := s.pool.QueryRow(r.Context(), `SELECT name FROM teams WHERE id = $1`, *req.TeamID).Scan(&teamName)
+	if err == pgx.ErrNoRows {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "team not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	// Verify the upstream exists.
+	var upstreamName string
+	err = s.pool.QueryRow(r.Context(), `SELECT name FROM upstream_servers WHERE id = $1`, req.UpstreamServerID).Scan(&upstreamName)
+	if err == pgx.ErrNoRows {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "upstream server not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+
+	plaintext, err := generateVirtualKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	encrypted, err := crypto.Encrypt(s.cfg.EncryptionKey, plaintext)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	keyHash := hashKey(plaintext)
+
+	var id int64
+	err = s.pool.QueryRow(r.Context(),
+		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id)
+		 VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+		encrypted, keyHash, label, req.UpstreamServerID, *req.TeamID,
+	).Scan(&id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+
+	k, err := s.getKey(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	k.Key = plaintext
+	writeJSON(w, http.StatusCreated, k)
+}
+
+// revokeKey marks a virtual key as revoked. Revoked keys stop working
+// immediately at the proxy.
+func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	tag, err := s.pool.Exec(r.Context(),
+		`UPDATE virtual_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL`, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "key not found or already revoked"})
+		return
+	}
+	k, err := s.getKey(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, k)
+}
+
+// getKey loads one virtual key with its team and upstream names.
+func (s *Server) getKey(ctx context.Context, id int64) (*virtualKey, error) {
+	var k virtualKey
+	err := s.pool.QueryRow(ctx,
+		`SELECT `+keyColumns+` `+keyJoins+` WHERE k.id = $1`, id,
+	).Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
+		&k.UpstreamServerID, &k.UpstreamName, &k.CreatedAt, &k.RevokedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &k, nil
+}
+
+// generateVirtualKey creates a new random virtual key in the format
+// mllm_<43 base64url chars> (32 random bytes).
+func generateVirtualKey() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return "mllm_" + base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+// hashKey returns the SHA-256 hex digest of a plaintext virtual key, used for
+// proxy lookup (same pattern as session token_hash).
+func hashKey(plaintext string) string {
+	sum := sha256.Sum256([]byte(plaintext))
+	return hex.EncodeToString(sum[:])
+}

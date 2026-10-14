@@ -32,6 +32,25 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.Handle("PATCH /api/admin/teams/{id}", s.requireAdmin(http.HandlerFunc(s.updateTeam)))
 	mux.Handle("DELETE /api/admin/teams/{id}", s.requireAdmin(http.HandlerFunc(s.deleteTeam)))
 
+	mux.Handle("GET /api/admin/keys", s.requireAdmin(http.HandlerFunc(s.listKeys)))
+	mux.Handle("POST /api/admin/keys", s.requireAdmin(http.HandlerFunc(s.createKey)))
+	mux.Handle("POST /api/admin/keys/{id}/revoke", s.requireAdmin(http.HandlerFunc(s.revokeKey)))
+
+	mux.Handle("GET /api/admin/invitations", s.requireAdmin(http.HandlerFunc(s.listInvitations)))
+	mux.Handle("POST /api/admin/invitations", s.requireAdmin(http.HandlerFunc(s.createInvitation)))
+	mux.Handle("DELETE /api/admin/invitations/{id}", s.requireAdmin(http.HandlerFunc(s.deleteInvitation)))
+
+	// Public / end-user endpoints.
+	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
+	mux.HandleFunc("POST /api/invitations/{token}/redeem", s.redeemInvitation)
+	mux.HandleFunc("POST /api/users/login", s.userLogin)
+	mux.HandleFunc("POST /api/users/logout", s.userLogout)
+	mux.Handle("GET /api/users/me", s.requireUser(http.HandlerFunc(s.userMe)))
+	mux.Handle("GET /api/me/keys", s.requireUser(http.HandlerFunc(s.myKeys)))
+
+	// Proxy: any /v1/* request is forwarded to the key's upstream server.
+	mux.HandleFunc("/v1/", s.proxy)
+
 	mux.Handle("/", web.Handler())
 	return logging(mux)
 }

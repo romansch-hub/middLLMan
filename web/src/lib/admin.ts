@@ -92,3 +92,73 @@ export async function deleteTeam(id: number): Promise<void> {
   const r = await apiFetch(`/api/admin/teams/${id}`, { method: "DELETE" });
   if (!r.ok) return unwrap(r);
 }
+
+export type VirtualKey = {
+  id: number;
+  label: string;
+  team_id: number | null;
+  team_name: string | null;
+  upstream_server_id: number;
+  upstream_name: string;
+  created_at: string;
+  revoked_at: string | null;
+  key?: string;
+};
+
+export type Invitation = {
+  id: number;
+  email: string | null;
+  team_id: number | null;
+  team_name: string | null;
+  expires_at: string;
+  used_at: string | null;
+  created_at: string;
+  invite_url?: string;
+};
+
+export async function listKeys(): Promise<VirtualKey[]> {
+  return asJSON(await apiFetch("/api/admin/keys"));
+}
+
+export async function createKey(input: {
+  label: string;
+  team_id: number;
+  upstream_server_id: number;
+}): Promise<VirtualKey> {
+  return asJSON(
+    await apiFetch("/api/admin/keys", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+export async function revokeKey(id: number): Promise<VirtualKey> {
+  return asJSON(
+    await apiFetch(`/api/admin/keys/${id}/revoke`, { method: "POST" }),
+  );
+}
+
+export async function listInvitations(): Promise<Invitation[]> {
+  return asJSON(await apiFetch("/api/admin/invitations"));
+}
+
+export async function createInvitation(input: {
+  email?: string;
+  team_id?: number;
+  expires_in_days?: number;
+}): Promise<Invitation> {
+  return asJSON(
+    await apiFetch("/api/admin/invitations", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+export async function deleteInvitation(id: number): Promise<void> {
+  const r = await apiFetch(`/api/admin/invitations/${id}`, {
+    method: "DELETE",
+  });
+  if (!r.ok) return unwrap(r);
+}

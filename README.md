@@ -136,8 +136,8 @@ HTTP API surface, and milestones — is in [docs/plan.md](docs/plan.md).
 | 2. Admin auth (argon2id, DB sessions) | Done |
 | 3. SPA shell + landing page + admin login | Done |
 | 4. Upstream servers + teams CRUD | Done |
-| 5. Team-shared virtual keys + invitations + invite redeem | Planned |
-| 6. Proxy pass-through with streaming | Planned |
+| 5. Team-shared virtual keys + invitations + invite redeem | Done |
+| 6. Proxy pass-through with streaming | Done |
 | 7. Licensing core (signed licenses, feature gate) | Planned |
 | 8. Enterprise: personal user keys | Planned |
 | 9. Enterprise: Entra ID SSO | Planned |

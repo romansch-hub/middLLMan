@@ -4,6 +4,11 @@ import Login from "./pages/Login";
 import Overview from "./pages/Overview";
 import Upstreams from "./pages/Upstreams";
 import Teams from "./pages/Teams";
+import Keys from "./pages/Keys";
+import Invitations from "./pages/Invitations";
+import Invite from "./pages/Invite";
+import Me from "./pages/Me";
+import UserLogin from "./pages/UserLogin";
 import NotFound from "./pages/NotFound";
 import ProtectedRoute from "./components/ProtectedRoute";
 import DashboardLayout from "./components/DashboardLayout";
@@ -13,6 +18,10 @@ export default function App() {
     <Routes>
       <Route path="/" element={<Landing />} />
       <Route path="/login" element={<Login />} />
+      <Route path="/user-login" element={<UserLogin />} />
+      <Route path="/invite" element={<Invite />} />
+      <Route path="/invite/:token" element={<Invite />} />
+      <Route path="/me" element={<Me />} />
       <Route
         path="/app"
         element={
@@ -24,6 +33,8 @@ export default function App() {
         <Route index element={<Overview />} />
         <Route path="upstreams" element={<Upstreams />} />
         <Route path="teams" element={<Teams />} />
+        <Route path="keys" element={<Keys />} />
+        <Route path="invitations" element={<Invitations />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>

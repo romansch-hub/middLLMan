@@ -22,9 +22,14 @@ export default function Landing() {
         <span className="text-lg font-semibold tracking-tight text-white">
           middLLMan
         </span>
-        <Link to="/login" className="text-sm text-slate-400 hover:text-white">
-          Admin login
-        </Link>
+        <div className="flex items-center gap-4">
+          <Link to="/user-login" className="text-sm text-slate-400 hover:text-white">
+            Sign in
+          </Link>
+          <Link to="/login" className="text-sm text-slate-400 hover:text-white">
+            Admin login
+          </Link>
+        </div>
       </header>
       <main className="mx-auto max-w-5xl px-4">
         <section className="flex flex-col items-center py-24 text-center">
