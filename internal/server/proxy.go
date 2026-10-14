@@ -38,18 +38,24 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Look up the key, its upstream, and decrypt the upstream API key.
+	// 2. Look up the key, its upstream, owner info, and decrypt the upstream API key.
 	var (
-		baseURL        string
+		baseURL         string
 		apiKeyEncrypted *string
+		keyID           int64
+		ownerType       string
+		ownerID         int64
+		upstreamID      int64
 	)
 	err := s.pool.QueryRow(r.Context(),
-		`SELECT u.base_url, u.api_key_encrypted
+		`SELECT u.base_url, u.api_key_encrypted, k.id,
+		        CASE WHEN k.team_id IS NOT NULL THEN 'team' ELSE 'user' END,
+		        COALESCE(k.team_id, k.user_id), k.upstream_server_id
 		 FROM virtual_keys k
 		 JOIN upstream_servers u ON u.id = k.upstream_server_id
 		 WHERE k.key_hash = $1 AND k.revoked_at IS NULL`,
 		hashKey(key),
-	).Scan(&baseURL, &apiKeyEncrypted)
+	).Scan(&baseURL, &apiKeyEncrypted, &keyID, &ownerType, &ownerID, &upstreamID)
 	if err == pgx.ErrNoRows {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or revoked key"})
 		return
@@ -69,14 +75,27 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 4. Build the upstream URL: base_url + original path + query.
+	// 4. Read the request body (needed for prompt token estimation and
+	// to forward to the upstream).
+	var reqBody []byte
+	if r.Body != nil {
+		reqBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+			return
+		}
+		r.Body.Close()
+	}
+	promptEstimate := estimatePromptTokens(reqBody)
+
+	// 5. Build the upstream URL: base_url + original path + query.
 	target := strings.TrimRight(baseURL, "/") + r.URL.Path
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
 
-	// 5. Create the upstream request, forwarding the body and relevant headers.
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
+	// 6. Create the upstream request, forwarding the body and relevant headers.
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, strings.NewReader(string(reqBody)))
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to build upstream request"})
 		return
@@ -87,7 +106,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		upReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	// 6. Send the request.
+	// 7. Send the request.
 	resp, err := proxyClient.Do(upReq)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream request failed"})
@@ -95,7 +114,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	// 7. Copy response headers (minus hop-by-hop) and status.
+	// 8. Copy response headers (minus hop-by-hop) and status.
 	dstHeader := w.Header()
 	for k, vv := range resp.Header {
 		if isHopHeader(k) {
@@ -109,9 +128,37 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	dstHeader.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(resp.StatusCode)
 
-	// 8. Stream the response body. Flush after each write so SSE events
-	// reach the client immediately.
-	flushCopy(w, resp.Body)
+	// 9. Stream the response body with metering.
+	ctx := r.Context()
+	contentType := resp.Header.Get("Content-Type")
+
+	if isStreamingResponse(contentType) {
+		// SSE: parse usage from stream, estimate if not present.
+		parser := &sseUsageParser{}
+		flushCopyMetered(w, resp.Body, parser)
+		parser.flush()
+		usage := parser.result(promptEstimate)
+		recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, usage)
+	} else {
+		// Non-streaming: buffer, parse usage, record, forward.
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return
+		}
+		usage := Usage{
+			PromptTokens:     promptEstimate,
+			CompletionTokens: 0,
+			Estimated:        true,
+		}
+		if u := parseUsageFromResponse(body); u != nil {
+			usage = *u
+		} else if len(body) > 0 {
+			// Estimate completion from response size as fallback.
+			usage.CompletionTokens = int64(len(body)/4 + 1)
+		}
+		recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, usage)
+		w.Write(body)
+	}
 }
 
 // bearerToken extracts the token from an "Authorization: Bearer <token>" header.
@@ -156,6 +203,26 @@ func flushCopy(w http.ResponseWriter, src io.Reader) {
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
+			w.Write(buf[:n])
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// flushCopyMetered is like flushCopy but also feeds each chunk to the SSE
+// usage parser for token metering.
+func flushCopyMetered(w http.ResponseWriter, src io.Reader, parser *sseUsageParser) {
+	flusher, canFlush := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			parser.feed(buf[:n])
 			w.Write(buf[:n])
 			if canFlush {
 				flusher.Flush()
