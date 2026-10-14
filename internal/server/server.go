@@ -42,6 +42,13 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 
 	mux.Handle("GET /api/admin/license", s.requireAdmin(http.HandlerFunc(s.licenseStatus)))
 
+	// Enterprise SSO admin endpoints (gated by license).
+	mux.Handle("GET /api/admin/sso", s.requireAdmin(http.HandlerFunc(s.getSSOSettings)))
+	mux.Handle("PUT /api/admin/sso", s.requireAdmin(s.requireFeature("sso", http.HandlerFunc(s.putSSOSettings))))
+	mux.Handle("GET /api/admin/sso/group-mappings", s.requireAdmin(http.HandlerFunc(s.listGroupMappings)))
+	mux.Handle("POST /api/admin/sso/group-mappings", s.requireAdmin(s.requireFeature("sso", http.HandlerFunc(s.createGroupMapping))))
+	mux.Handle("DELETE /api/admin/sso/group-mappings/{id}", s.requireAdmin(s.requireFeature("sso", http.HandlerFunc(s.deleteGroupMapping))))
+
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
 	mux.HandleFunc("POST /api/invitations/{token}/redeem", s.redeemInvitation)
@@ -49,6 +56,10 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.HandleFunc("POST /api/users/logout", s.userLogout)
 	mux.Handle("GET /api/users/me", s.requireUser(http.HandlerFunc(s.userMe)))
 	mux.Handle("GET /api/me/keys", s.requireUser(http.HandlerFunc(s.myKeys)))
+
+	// SSO endpoints.
+	mux.HandleFunc("GET /login/sso", s.ssoLogin)
+	mux.HandleFunc("GET /api/auth/sso/callback", s.ssoCallback)
 
 	// Proxy: any /v1/* request is forwarded to the key's upstream server.
 	mux.HandleFunc("/v1/", s.proxy)
