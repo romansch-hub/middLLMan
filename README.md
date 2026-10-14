@@ -135,7 +135,7 @@ HTTP API surface, and milestones — is in [docs/plan.md](docs/plan.md).
 | 1. Scaffold (Go module, docker-compose, migrations, config) | Done |
 | 2. Admin auth (argon2id, DB sessions) | Done |
 | 3. SPA shell + landing page + admin login | Done |
-| 4. Upstream servers + teams CRUD | Planned |
+| 4. Upstream servers + teams CRUD | Done |
 | 5. Team-shared virtual keys + invitations + invite redeem | Planned |
 | 6. Proxy pass-through with streaming | Planned |
 | 7. Licensing core (signed licenses, feature gate) | Planned |

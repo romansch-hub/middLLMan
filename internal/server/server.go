@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,6 +21,17 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.HandleFunc("POST /api/admin/login", s.adminLogin)
 	mux.HandleFunc("POST /api/admin/logout", s.adminLogout)
 	mux.Handle("GET /api/admin/me", s.requireAdmin(http.HandlerFunc(s.adminMe)))
+
+	mux.Handle("GET /api/admin/upstreams", s.requireAdmin(http.HandlerFunc(s.listUpstreams)))
+	mux.Handle("POST /api/admin/upstreams", s.requireAdmin(http.HandlerFunc(s.createUpstream)))
+	mux.Handle("PATCH /api/admin/upstreams/{id}", s.requireAdmin(http.HandlerFunc(s.updateUpstream)))
+	mux.Handle("DELETE /api/admin/upstreams/{id}", s.requireAdmin(http.HandlerFunc(s.deleteUpstream)))
+
+	mux.Handle("GET /api/admin/teams", s.requireAdmin(http.HandlerFunc(s.listTeams)))
+	mux.Handle("POST /api/admin/teams", s.requireAdmin(http.HandlerFunc(s.createTeam)))
+	mux.Handle("PATCH /api/admin/teams/{id}", s.requireAdmin(http.HandlerFunc(s.updateTeam)))
+	mux.Handle("DELETE /api/admin/teams/{id}", s.requireAdmin(http.HandlerFunc(s.deleteTeam)))
+
 	mux.Handle("/", web.Handler())
 	return logging(mux)
 }
@@ -38,6 +50,27 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+// decodeJSON decodes the request body into v, writing a 400 response and
+// returning false on failure.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return false
+	}
+	return true
+}
+
+// pathID parses the {id} path parameter, writing a 400 response and returning
+// false on failure.
+func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return 0, false
+	}
+	return id, true
 }
 
 func logging(next http.Handler) http.Handler {

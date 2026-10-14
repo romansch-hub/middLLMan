@@ -1,0 +1,216 @@
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  createTeam,
+  deleteTeam,
+  listTeams,
+  renameTeam,
+  type Team,
+} from "../lib/admin";
+
+const inputClass =
+  "mt-1 w-full rounded-md border border-white/10 bg-[#0f1115] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none";
+const buttonClass =
+  "rounded-md bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-400 disabled:opacity-60";
+const ghostButtonClass =
+  "rounded-md border border-white/10 px-3 py-1.5 text-sm text-slate-300 hover:bg-white/5 hover:text-white disabled:opacity-60";
+const dangerButtonClass =
+  "rounded-md border border-red-500/30 px-3 py-1.5 text-sm text-red-300 hover:bg-red-500/10 disabled:opacity-60";
+
+function formatDate(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString();
+}
+
+export default function Teams() {
+  const [teams, setTeams] = useState<Team[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [showForm, setShowForm] = useState(false);
+  const [editing, setEditing] = useState<Team | null>(null);
+  const [name, setName] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const load = async () => {
+    setError(null);
+    try {
+      setTeams(await listTeams());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load teams.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const resetForm = () => {
+    setShowForm(false);
+    setEditing(null);
+    setName("");
+  };
+
+  const startEdit = (t: Team) => {
+    setEditing(t);
+    setShowForm(true);
+    setName(t.name);
+    setError(null);
+  };
+
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSubmitting(true);
+    try {
+      if (editing) {
+        await renameTeam(editing.id, name);
+      } else {
+        await createTeam(name);
+      }
+      resetForm();
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save team.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const onDelete = async (t: Team) => {
+    if (
+      !window.confirm(
+        `Delete team "${t.name}"? Members keep their accounts, but the team's virtual keys are revoked.`,
+      )
+    ) {
+      return;
+    }
+    setError(null);
+    try {
+      await deleteTeam(t.id);
+      if (editing?.id === t.id) resetForm();
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete team.");
+    }
+  };
+
+  return (
+    <div>
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-white">
+            Teams
+          </h1>
+          <p className="mt-1 text-sm text-slate-400">
+            Group users and share virtual keys between them.
+          </p>
+        </div>
+        {!showForm && (
+          <button onClick={() => { setEditing(null); setShowForm(true); setError(null); }} className={buttonClass}>
+            Add team
+          </button>
+        )}
+      </div>
+
+      {error && (
+        <div className="mt-4 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300">
+          {error}
+        </div>
+      )}
+
+      {showForm && (
+        <form
+          onSubmit={onSubmit}
+          className="mt-6 rounded-xl border border-white/10 bg-white/[0.03] p-6"
+        >
+          <h2 className="text-sm font-medium text-white">
+            {editing ? `Rename team "${editing.name}"` : "New team"}
+          </h2>
+          <label className="mt-4 block text-sm text-slate-400">
+            Name
+            <input
+              type="text"
+              required
+              placeholder="research"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className={inputClass}
+            />
+          </label>
+          <div className="mt-6 flex gap-3">
+            <button type="submit" disabled={submitting} className={buttonClass}>
+              {submitting
+                ? "Saving…"
+                : editing
+                  ? "Save changes"
+                  : "Create team"}
+            </button>
+            <button
+              type="button"
+              onClick={resetForm}
+              className={ghostButtonClass}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="mt-6 overflow-x-auto rounded-xl border border-white/10">
+        <table className="w-full text-left text-sm">
+          <thead className="border-b border-white/10 text-slate-400">
+            <tr>
+              <th className="px-4 py-3 font-medium">Name</th>
+              <th className="px-4 py-3 font-medium">Members</th>
+              <th className="px-4 py-3 font-medium">Keys</th>
+              <th className="px-4 py-3 font-medium">Created</th>
+              <th className="px-4 py-3 font-medium text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {loading ? (
+              <tr>
+                <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                  Loading…
+                </td>
+              </tr>
+            ) : teams.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                  No teams yet.
+                </td>
+              </tr>
+            ) : (
+              teams.map((t) => (
+                <tr key={t.id} className="border-b border-white/5 last:border-0">
+                  <td className="px-4 py-3 text-white">{t.name}</td>
+                  <td className="px-4 py-3 text-slate-300">{t.member_count}</td>
+                  <td className="px-4 py-3 text-slate-300">{t.key_count}</td>
+                  <td className="px-4 py-3 text-slate-400">
+                    {formatDate(t.created_at)}
+                  </td>
+                  <td className="px-4 py-3 text-right">
+                    <button
+                      onClick={() => startEdit(t)}
+                      className={ghostButtonClass + " mr-2"}
+                    >
+                      Rename
+                    </button>
+                    <button
+                      onClick={() => onDelete(t)}
+                      className={dangerButtonClass}
+                    >
+                      Delete
+                    </button>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

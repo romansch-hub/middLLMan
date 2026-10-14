@@ -1,6 +1,9 @@
 # Local environment overrides (never commit secrets).
 .env
 
+# Auto-generated encryption key file (secrets at rest).
+.mllm-encryption-key
+
 # Go build artifacts.
 /bin/
 /middllman

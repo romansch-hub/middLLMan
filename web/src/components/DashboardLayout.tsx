@@ -1,8 +1,11 @@
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 
-// Sections join this nav as their pages land (milestones 4+).
-const navItems = [{ to: "/app", label: "Overview", end: true }];
+const navItems = [
+  { to: "/app", label: "Overview", end: true },
+  { to: "/app/upstreams", label: "Upstreams" },
+  { to: "/app/teams", label: "Teams" },
+];
 
 export default function DashboardLayout() {
   const { user, logout } = useAuth();

@@ -5,6 +5,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/romansch-hub/middLLMan/internal/crypto"
 )
 
 // Config holds runtime configuration loaded from the environment.
@@ -14,20 +16,28 @@ type Config struct {
 	AdminUsername string
 	AdminPassword string
 	CookieSecure  bool
+	// EncryptionKey encrypts secrets at rest (upstream API keys, virtual
+	// keys). Resolved from MLLM_ENCRYPTION_KEY or a generated key file.
+	EncryptionKey []byte
 }
 
 // Load reads configuration from environment variables, falling back to
 // defaults. A .env file in the working directory is read first, best effort;
 // real environment variables always win.
-func Load() Config {
+func Load() (Config, error) {
 	loadDotEnv(".env")
+	encryptionKey, err := crypto.LoadKey()
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		Addr:          getEnv("MLLM_ADDR", ":8080"),
 		DatabaseURL:   getEnv("MLLM_DATABASE_URL", "postgres://middllman:middllman@localhost:5432/middllman?sslmode=disable"),
 		AdminUsername: getEnv("MLLM_ADMIN_USERNAME", ""),
 		AdminPassword: getEnv("MLLM_ADMIN_PASSWORD", ""),
 		CookieSecure:  getEnvBool("MLLM_COOKIE_SECURE", false),
-	}
+		EncryptionKey: encryptionKey,
+	}, nil
 }
 
 func getEnv(key, fallback string) string {
