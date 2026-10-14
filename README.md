@@ -85,15 +85,31 @@ deprioritizes them.
 
 ## Quick start
 
+### Development (Docker)
+
 ```bash
 git clone https://github.com/romansch-hub/middLLMan.git
 cd middLLMan
 docker compose up
 ```
 
-This starts PostgreSQL 16 and the app on http://localhost:8080.
+This starts PostgreSQL 16 and the app (via `go run`, with a module cache
+volume) on http://localhost:8080.
 
-To run without Docker (requires a reachable PostgreSQL):
+### Production (Docker)
+
+```bash
+docker compose -f docker-compose.prod.yml up -d --build
+```
+
+This builds a multi-stage image: the React SPA is built with Node, the Go
+binary is compiled with `CGO_ENABLED=0`, and the final image is a distroless
+static binary running as nonroot. Set `MLLM_ADMIN_USERNAME` and
+`MLLM_ADMIN_PASSWORD` in a `.env` file or the environment.
+
+### Without Docker
+
+Requires a reachable PostgreSQL:
 
 ```bash
 go run ./cmd/server
@@ -141,7 +157,7 @@ HTTP API surface, and milestones — is in [docs/plan.md](docs/plan.md).
 | 7. Licensing core (signed licenses, feature gate) | Planned |
 | 8. Enterprise: personal user keys | Planned |
 | 9. Enterprise: Entra ID SSO | Planned |
-| 10. Polish + Dockerfile + README + LICENSE | Planned |
+| 10. Polish + Dockerfile + README + LICENSE | Done |
 | 11. Token metering (usage events, streaming-aware counting) | Planned |
 | 12. Budgets (per team/user allowances, admin UI, optional hard cap) | Planned |
 | 13. QoS dispatcher (priority queues, fair-share weights, dashboard) | Planned |

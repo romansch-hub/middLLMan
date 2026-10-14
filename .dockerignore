@@ -1,0 +1,9 @@
+.git
+.gitignore
+.env
+.mllm-encryption-key
+node_modules
+web/node_modules
+dist
+*.md
+docs/
