@@ -346,6 +346,15 @@ export async function listUsage(params?: {
   return asJSON(await apiFetch(`/api/admin/usage${qs ? `?${qs}` : ""}`));
 }
 
+export type QoSOwnerStatus = {
+  owner_type: string;
+  owner_id: number;
+  owner_name?: string;
+  queued: number;
+  min_position: number;
+  max_wait_seconds: number;
+};
+
 export type QoSProviderStatus = {
   upstream_id: number;
   name: string;
@@ -354,6 +363,7 @@ export type QoSProviderStatus = {
   max_concurrent: number;
   queue_bypass: boolean;
   max_queue_wait_seconds: number | null;
+  owners: QoSOwnerStatus[];
 };
 
 export type QoSStatus = {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"container/heap"
+	"math"
 	"testing"
 	"time"
 )
@@ -93,5 +94,94 @@ func TestPriorityQueue(t *testing.T) {
 		if item.weight != want {
 			t.Errorf("pop %d: weight = %v, want %v", i, item.weight, want)
 		}
+	}
+}
+
+func TestAgingBonus(t *testing.T) {
+	tests := []struct {
+		wait time.Duration
+		want float64
+	}{
+		{0, 0},
+		{5 * time.Minute, 0.25},
+		{10 * time.Minute, 0.5},
+		{20 * time.Minute, 0.5}, // saturates
+		{-time.Minute, 0},       // negative wait clamps to 0
+	}
+	for _, tt := range tests {
+		if got := agingBonus(tt.wait); math.Abs(got-tt.want) > 0.001 {
+			t.Errorf("agingBonus(%v) = %v, want %v", tt.wait, got, tt.want)
+		}
+	}
+}
+
+func TestEffectiveWeight(t *testing.T) {
+	now := time.Now()
+	req := &queuedRequest{weight: 0.3, enqueued: now.Add(-5 * time.Minute)}
+	if got := effectiveWeight(req, now); math.Abs(got-0.55) > 0.001 {
+		t.Errorf("effectiveWeight = %v, want 0.55", got)
+	}
+}
+
+func TestPriorityQueueAgingCatchUp(t *testing.T) {
+	// A low-weight request that has waited 10 minutes gains +0.5 and must
+	// overtake a fresher request with a higher static weight — the aging
+	// term is what prevents starvation of deprioritized owners.
+	pq := &priorityQueue{}
+	now := time.Now()
+	aged := &queuedRequest{weight: 0.1, enqueued: now.Add(-10 * time.Minute)} // effective 0.6
+	fresh := &queuedRequest{weight: 0.5, enqueued: now}                       // effective 0.5
+	heap.Push(pq, aged)
+	heap.Push(pq, fresh)
+
+	if got := heap.Pop(pq).(*queuedRequest); got != aged {
+		t.Errorf("first pop = static weight %v, want the aged request (static 0.1, effective 0.6)", got.weight)
+	}
+}
+
+func TestUpdatePositionsRankBased(t *testing.T) {
+	d := &upstreamDispatcher{}
+	now := time.Now()
+	low := &queuedRequest{weight: 0.5, enqueued: now}
+	high := &queuedRequest{weight: 1.0, enqueued: now.Add(time.Second)}
+	mid := &queuedRequest{weight: 0.8, enqueued: now.Add(2 * time.Second)}
+	for _, req := range []*queuedRequest{low, high, mid} {
+		heap.Push(&d.queue, req)
+	}
+	d.updatePositions()
+
+	if high.queuePos != 1 || mid.queuePos != 2 || low.queuePos != 3 {
+		t.Errorf("positions = high:%d mid:%d low:%d, want 1/2/3 (rank by effective weight)",
+			high.queuePos, mid.queuePos, low.queuePos)
+	}
+}
+
+func TestOwnerSnapshot(t *testing.T) {
+	d := &upstreamDispatcher{}
+	now := time.Now()
+	a1 := &queuedRequest{weight: 1.0, ownerType: "team", ownerID: 1, enqueued: now.Add(-30 * time.Second)}
+	a2 := &queuedRequest{weight: 0.9, ownerType: "team", ownerID: 1, enqueued: now.Add(-10 * time.Second)}
+	b1 := &queuedRequest{weight: 0.8, ownerType: "user", ownerID: 7, enqueued: now.Add(-60 * time.Second)}
+	for _, req := range []*queuedRequest{a1, a2, b1} {
+		heap.Push(&d.queue, req)
+	}
+	d.updatePositions()
+
+	snap := d.ownerSnapshot()
+	if len(snap) != 2 {
+		t.Fatalf("ownerSnapshot len = %d, want 2", len(snap))
+	}
+	// Sorted by longest wait first: user 7 (60s) before team 1 (30s).
+	if snap[0].OwnerType != "user" || snap[0].OwnerID != 7 {
+		t.Errorf("snap[0] = %s %d, want user 7 (longest wait first)", snap[0].OwnerType, snap[0].OwnerID)
+	}
+	if snap[0].Queued != 1 || snap[0].MinPosition != 3 || snap[0].MaxWaitSecs < 59 {
+		t.Errorf("snap[0] = %+v, want queued=1 min_position=3 max_wait~60", snap[0])
+	}
+	if snap[1].OwnerType != "team" || snap[1].OwnerID != 1 {
+		t.Errorf("snap[1] = %s %d, want team 1", snap[1].OwnerType, snap[1].OwnerID)
+	}
+	if snap[1].Queued != 2 || snap[1].MinPosition != 1 {
+		t.Errorf("snap[1] = %+v, want queued=2 min_position=1", snap[1])
 	}
 }

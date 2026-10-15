@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -757,5 +758,331 @@ func TestIntegrationUpstreamQoS(t *testing.T) {
 	decodeRespJSON(t, resp, &updatedResp)
 	if !updatedResp.QueueBypass {
 		t.Error("queue_bypass should be true after PATCH")
+	}
+}
+
+// blockingUpstream returns an httptest server that signals each request
+// arrival on received and blocks until release is closed, then responds with
+// a fixed usage payload.
+func blockingUpstream(t *testing.T) (upstream *httptest.Server, received chan struct{}, release chan struct{}) {
+	t.Helper()
+	received = make(chan struct{}, 16)
+	release = make(chan struct{})
+	upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{
+			"id": "chatcmpl-test",
+			"object": "chat.completion",
+			"choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}],
+			"usage": {"prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49}
+		}`)
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream, received, release
+}
+
+// createTeamAndKey creates a team and a virtual key bound to the upstream,
+// returning the team ID and the plaintext key.
+func createTeamAndKey(t *testing.T, client *http.Client, baseURL, teamName string, upstreamID int64) (int64, string) {
+	t.Helper()
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": teamName})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create team: status %d, body %s", resp.StatusCode, body)
+	}
+	var teamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &teamResp)
+
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/keys", map[string]any{
+		"label":              teamName + "-key",
+		"team_id":            teamResp.ID,
+		"upstream_server_id": upstreamID,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create key: status %d, body %s", resp.StatusCode, body)
+	}
+	var keyResp struct {
+		Key string `json:"key"`
+	}
+	decodeRespJSON(t, resp, &keyResp)
+	return teamResp.ID, keyResp.Key
+}
+
+// TestIntegrationQoSPerOwnerVisibility proves the per-owner queue visibility
+// (plan v2.5 milestone A3): with the single concurrency slot occupied, a
+// second request queues and appears under its owning team in
+// GET /api/admin/qos, and reports its queue position on completion.
+func TestIntegrationQoSPerOwnerVisibility(t *testing.T) {
+	upstream, received, release := blockingUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":                    "blocking-upstream",
+		"base_url":                upstream.URL,
+		"max_concurrent_requests": 1,
+		"queue_bypass":            false,
+		"max_queue_wait_seconds":  30,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var upstreamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &upstreamResp)
+
+	teamID, key := createTeamAndKey(t, client, baseURL, "queue-team", upstreamResp.ID)
+
+	chatBody := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+	proxyReq := func() *http.Request {
+		req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+		if err != nil {
+			t.Fatalf("new proxy request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		return req
+	}
+
+	// Request 1 occupies the single concurrency slot.
+	blockerDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq())
+		if err != nil {
+			t.Errorf("blocker request: %v", err)
+		}
+		blockerDone <- r
+	}()
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never received the blocker request")
+	}
+
+	// Request 2 queues behind it.
+	queuedDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq())
+		if err != nil {
+			t.Errorf("queued request: %v", err)
+		}
+		queuedDone <- r
+	}()
+
+	// Poll the dashboard until the queued request shows up under its owner.
+	type ownerEntry struct {
+		OwnerType   string  `json:"owner_type"`
+		OwnerID     int64   `json:"owner_id"`
+		OwnerName   string  `json:"owner_name"`
+		Queued      int     `json:"queued"`
+		MinPosition int     `json:"min_position"`
+		MaxWaitSecs float64 `json:"max_wait_seconds"`
+	}
+	var qosResp struct {
+		Upstreams []struct {
+			UpstreamID int64        `json:"upstream_id"`
+			QueueDepth int          `json:"queue_depth"`
+			InFlight   int          `json:"in_flight"`
+			Owners     []ownerEntry `json:"owners"`
+		} `json:"upstreams"`
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp = doJSON(t, client, baseURL, "GET", "/api/admin/qos", nil)
+		decodeRespJSON(t, resp, &qosResp)
+		if len(qosResp.Upstreams) == 1 && qosResp.Upstreams[0].QueueDepth == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queued request never appeared in QoS status: %+v", qosResp)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	u := qosResp.Upstreams[0]
+	if u.UpstreamID != upstreamResp.ID {
+		t.Errorf("upstream id = %d, want %d", u.UpstreamID, upstreamResp.ID)
+	}
+	if u.InFlight != 1 {
+		t.Errorf("in_flight = %d, want 1 (blocker occupying the slot)", u.InFlight)
+	}
+	if len(u.Owners) != 1 {
+		t.Fatalf("owners len = %d, want 1: %+v", len(u.Owners), u.Owners)
+	}
+	o := u.Owners[0]
+	if o.OwnerType != "team" || o.OwnerID != teamID {
+		t.Errorf("owner = %s %d, want team %d", o.OwnerType, o.OwnerID, teamID)
+	}
+	if o.OwnerName != "queue-team" {
+		t.Errorf("owner_name = %q, want queue-team", o.OwnerName)
+	}
+	if o.Queued != 1 || o.MinPosition != 1 {
+		t.Errorf("owner queue = %d queued at pos %d, want 1 at pos 1", o.Queued, o.MinPosition)
+	}
+	if o.MaxWaitSecs < 0 {
+		t.Errorf("max_wait_seconds = %v, want >= 0", o.MaxWaitSecs)
+	}
+
+	// Release the upstream; both requests complete.
+	close(release)
+	blockerResp := <-blockerDone
+	queuedResp := <-queuedDone
+	if blockerResp == nil || queuedResp == nil {
+		t.Fatal("a proxied request failed")
+	}
+	blockerResp.Body.Close()
+	if blockerResp.StatusCode != http.StatusOK {
+		t.Errorf("blocker status = %d, want 200", blockerResp.StatusCode)
+	}
+	if got := queuedResp.Header.Get("X-middLLMan-Queue-Position"); got != "1" {
+		t.Errorf("queued response X-middLLMan-Queue-Position = %q, want 1", got)
+	}
+	if got := queuedResp.Header.Get("X-middLLMan-Weight"); got == "" {
+		t.Error("queued response should include X-middLLMan-Weight")
+	}
+	queuedResp.Body.Close()
+	if queuedResp.StatusCode != http.StatusOK {
+		t.Errorf("queued status = %d, want 200", queuedResp.StatusCode)
+	}
+}
+
+// TestIntegrationQoSRejectionSemantics proves the standardized rejection
+// semantics (plan v2.5 milestone A2): a hard-cap rejection is a 429 with
+// Retry-After + X-RateLimit-Limit/Remaining/Reset, and a queue wait timeout
+// is a 503 with Retry-After.
+func TestIntegrationQoSRejectionSemantics(t *testing.T) {
+	_, client, baseURL := setupIntegrationTest(t)
+
+	// --- Part 1: request exceeding max queue wait → 503 + Retry-After ---
+	// max_queue_wait_seconds bounds the total time a request spends in the
+	// QoS path (queue + upstream exchange): the proxy handler's timer fires
+	// when the request has not completed within the limit. A slow upstream
+	// with a 1s limit exercises exactly that path.
+	upstream, _, release := blockingUpstream(t)
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":                    "slow-upstream",
+		"base_url":                upstream.URL,
+		"max_concurrent_requests": 4,
+		"queue_bypass":            false,
+		"max_queue_wait_seconds":  1,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var upstreamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &upstreamResp)
+
+	_, key := createTeamAndKey(t, client, baseURL, "slow-team", upstreamResp.ID)
+
+	chatBody := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+	req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+	if err != nil {
+		t.Fatalf("new proxy request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+
+	// The upstream holds the request past the 1s limit → 503 + Retry-After.
+	timeoutResp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("timeout request: %v", err)
+	}
+	timeoutResp.Body.Close()
+	if timeoutResp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("timeout status = %d, want 503", timeoutResp.StatusCode)
+	}
+	if got := timeoutResp.Header.Get("Retry-After"); got != "1" {
+		t.Errorf("timeout Retry-After = %q, want 1", got)
+	}
+
+	// Let the in-flight request finish before the test DB is torn down.
+	close(release)
+	time.Sleep(300 * time.Millisecond)
+
+	// --- Part 2: hard cap → 429 + Retry-After + X-RateLimit-* ---
+	normal := mockUpstream(t)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":     "normal-upstream",
+		"base_url": normal.URL,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var normalUpstreamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &normalUpstreamResp)
+
+	teamID, key2 := createTeamAndKey(t, client, baseURL, "capped-team", normalUpstreamResp.ID)
+
+	// Each mock response consumes 49 tokens; a hard cap of 40 lets one
+	// request through and rejects the next.
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/budgets", map[string]any{
+		"owner_type":      "team",
+		"owner_id":        teamID,
+		"tokens_limit":    1000000,
+		"period":          "monthly",
+		"hard_cap_tokens": 40,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create budget: status %d, body %s", resp.StatusCode, body)
+	}
+	resp.Body.Close()
+
+	req1, _ := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Authorization", "Bearer "+key2)
+	okResp, err := client.Do(req1)
+	if err != nil {
+		t.Fatalf("under-cap request: %v", err)
+	}
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("under-cap request status = %d, want 200", okResp.StatusCode)
+	}
+
+	req2, _ := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Authorization", "Bearer "+key2)
+	cappedResp, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("over-cap request: %v", err)
+	}
+	cappedResp.Body.Close()
+	if cappedResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("over-cap status = %d, want 429", cappedResp.StatusCode)
+	}
+	if ra := cappedResp.Header.Get("Retry-After"); ra == "" {
+		t.Error("429 should include Retry-After")
+	} else if secs, err := strconv.Atoi(ra); err != nil || secs <= 0 {
+		t.Errorf("Retry-After = %q, want a positive integer", ra)
+	}
+	if got := cappedResp.Header.Get("X-RateLimit-Limit"); got != "40" {
+		t.Errorf("X-RateLimit-Limit = %q, want 40", got)
+	}
+	if got := cappedResp.Header.Get("X-RateLimit-Remaining"); got != "0" {
+		t.Errorf("X-RateLimit-Remaining = %q, want 0", got)
+	}
+	resetStr := cappedResp.Header.Get("X-RateLimit-Reset")
+	resetUnix, err := strconv.ParseInt(resetStr, 10, 64)
+	if err != nil || resetUnix <= time.Now().Unix() {
+		t.Errorf("X-RateLimit-Reset = %q, want a unix time in the future", resetStr)
 	}
 }

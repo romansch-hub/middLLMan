@@ -5,6 +5,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -39,12 +40,7 @@ func computeWeight(usageRatio float64, priorityMultiplier float64, queueWait tim
 	}
 	w := base * priorityMultiplier
 
-	// Aging: effective weight grows with queue wait, up to +0.5 over 10 minutes.
-	agingFactor := float64(queueWait) / float64(10*time.Minute)
-	if agingFactor > 1.0 {
-		agingFactor = 1.0
-	}
-	w += 0.5 * agingFactor
+	w += agingBonus(queueWait)
 
 	if w < 0.01 {
 		w = 0.01
@@ -52,10 +48,35 @@ func computeWeight(usageRatio float64, priorityMultiplier float64, queueWait tim
 	return w
 }
 
+// agingBonus returns the SLURM-style age factor: +0 to +0.5 based on queue
+// wait, saturating after 10 minutes.
+func agingBonus(queueWait time.Duration) float64 {
+	if queueWait < 0 {
+		queueWait = 0
+	}
+	f := float64(queueWait) / float64(10*time.Minute)
+	if f > 1 {
+		f = 1
+	}
+	return 0.5 * f
+}
+
+// effectiveWeight returns a queued request's current weight: the static
+// enqueue-time weight plus the aging bonus for time spent waiting. Applying
+// aging dynamically (instead of freezing the weight at enqueue) is what lets
+// long-waiting requests catch up — the anti-starvation property of the SLURM
+// age factor.
+func effectiveWeight(req *queuedRequest, now time.Time) float64 {
+	return req.weight + agingBonus(now.Sub(req.enqueued))
+}
+
 // ── Priority queue ───────────────────────────────────────────────────
 
 // queuedRequest is a request waiting in the QoS queue.
 type queuedRequest struct {
+	// weight is the static fair-share weight computed at enqueue time
+	// (queueWait = 0). The aging bonus is applied dynamically via
+	// effectiveWeight, so waiting requests gain priority over time.
 	weight    float64
 	enqueued  time.Time
 	ownerType string
@@ -76,8 +97,10 @@ type priorityQueue []*queuedRequest
 func (pq priorityQueue) Len() int { return len(pq) }
 
 func (pq priorityQueue) Less(i, j int) bool {
-	if pq[i].weight != pq[j].weight {
-		return pq[i].weight > pq[j].weight
+	now := time.Now()
+	wi, wj := effectiveWeight(pq[i], now), effectiveWeight(pq[j], now)
+	if wi != wj {
+		return wi > wj
 	}
 	return pq[i].enqueued.Before(pq[j].enqueued)
 }
@@ -168,8 +191,10 @@ func (m *qosManager) getDispatcher(ctx context.Context, upstreamID int64) (*upst
 	d.cond = sync.NewCond(&d.mu)
 	m.dispatchers[upstreamID] = d
 
-	// Start the dispatcher goroutine.
+	// Start the dispatcher goroutine and the position refresher (keeps
+	// reported queue positions and wait times current while requests wait).
 	go d.run()
+	go d.positionTicker()
 
 	return d, nil
 }
@@ -234,6 +259,7 @@ func (d *upstreamDispatcher) run() {
 		// Pop highest-weight request.
 		item := heap.Pop(&d.queue).(*queuedRequest)
 		d.inFlight++
+		d.updatePositions()
 		d.mu.Unlock()
 
 		// Dispatch in a separate goroutine so the loop can continue.
@@ -269,9 +295,34 @@ func (d *upstreamDispatcher) enqueue(ctx context.Context, weight float64, ownerT
 	return req, nil
 }
 
-// updatePositions recalculates queue positions (must hold lock).
+// positionTicker refreshes queue positions once per second so positions and
+// wait times reported to clients and the dashboard stay current even when no
+// dispatches are happening.
+func (d *upstreamDispatcher) positionTicker() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		d.mu.Lock()
+		d.updatePositions()
+		d.mu.Unlock()
+	}
+}
+
+// updatePositions recalculates queue positions by effective weight (rank 1 =
+// dispatched next), so positions reflect aging rather than the heap's internal
+// array order (must hold lock).
 func (d *upstreamDispatcher) updatePositions() {
-	for i, item := range d.queue {
+	now := time.Now()
+	sorted := make([]*queuedRequest, len(d.queue))
+	copy(sorted, d.queue)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		wi, wj := effectiveWeight(sorted[i], now), effectiveWeight(sorted[j], now)
+		if wi != wj {
+			return wi > wj
+		}
+		return sorted[i].enqueued.Before(sorted[j].enqueued)
+	})
+	for i, item := range sorted {
 		item.queuePos = i + 1
 	}
 }
@@ -288,6 +339,56 @@ func (d *upstreamDispatcher) inFlightCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.inFlight
+}
+
+// ownerSnapshot returns per-owner queue aggregates: how many requests each
+// owner has queued, the best (smallest) queue position among them, and the
+// longest wait. Sorted by longest wait first (most urgent owner on top).
+func (d *upstreamDispatcher) ownerSnapshot() []ownerQueueStatus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	now := time.Now()
+	type ownerKey struct {
+		ownerType string
+		ownerID   int64
+	}
+	agg := map[ownerKey]*ownerQueueStatus{}
+	for _, req := range d.queue {
+		k := ownerKey{req.ownerType, req.ownerID}
+		a, ok := agg[k]
+		if !ok {
+			a = &ownerQueueStatus{
+				OwnerType:   req.ownerType,
+				OwnerID:     req.ownerID,
+				MinPosition: req.queuePos,
+				MaxWaitSecs: now.Sub(req.enqueued).Seconds(),
+			}
+			agg[k] = a
+		}
+		a.Queued++
+		if req.queuePos < a.MinPosition {
+			a.MinPosition = req.queuePos
+		}
+		if wait := now.Sub(req.enqueued).Seconds(); wait > a.MaxWaitSecs {
+			a.MaxWaitSecs = wait
+		}
+	}
+
+	out := make([]ownerQueueStatus, 0, len(agg))
+	for _, a := range agg {
+		out = append(out, *a)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MaxWaitSecs != out[j].MaxWaitSecs {
+			return out[i].MaxWaitSecs > out[j].MaxWaitSecs
+		}
+		if out[i].OwnerType != out[j].OwnerType {
+			return out[i].OwnerType < out[j].OwnerType
+		}
+		return out[i].OwnerID < out[j].OwnerID
+	})
+	return out
 }
 
 // ── Consumption and budget queries ───────────────────────────────────
@@ -346,29 +447,43 @@ type budget struct {
 	CurrentWeight      float64    `json:"current_weight,omitempty"`
 }
 
-// checkHardCap returns a Retry-After duration if the owner is over their
-// hard cap, or 0 if they are within limits.
-func checkHardCap(ctx context.Context, pool *pgxpool.Pool, ownerType string, ownerID int64) (int, error) {
+// hardCapRejection describes a hard-cap rejection with the standard
+// rate-limit response headers (Kong/LiteLLM convention).
+type hardCapRejection struct {
+	Limit         int64 // hard_cap_tokens
+	Remaining     int64 // always 0 — the owner is at or over the cap
+	ResetUnix     int64 // unix time when the budget period resets
+	RetryAfterSec int   // seconds until the period resets
+}
+
+// checkHardCap returns a hardCapRejection if the owner is at or over their
+// hard cap, or nil if they are within limits.
+func checkHardCap(ctx context.Context, pool *pgxpool.Pool, ownerType string, ownerID int64) (*hardCapRejection, error) {
 	b, err := getBudget(ctx, pool, ownerType, ownerID)
 	if err != nil || b == nil || b.HardCapTokens == nil {
-		return 0, err
+		return nil, err
 	}
 	consumed, err := getConsumption(ctx, pool, ownerType, ownerID, b.Period)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if consumed >= *b.HardCapTokens {
-		// Retry-After: seconds until period resets.
-		now := time.Now()
-		reset := periodStart(b.Period, now)
-		if b.Period == "daily" {
-			reset = reset.Add(24 * time.Hour)
-		} else {
-			reset = reset.AddDate(0, 1, 0)
-		}
-		return int(reset.Sub(now).Seconds()), nil
+	if consumed < *b.HardCapTokens {
+		return nil, nil
 	}
-	return 0, nil
+	// Retry-After: seconds until the period resets.
+	now := time.Now()
+	reset := periodStart(b.Period, now)
+	if b.Period == "daily" {
+		reset = reset.Add(24 * time.Hour)
+	} else {
+		reset = reset.AddDate(0, 1, 0)
+	}
+	return &hardCapRejection{
+		Limit:         *b.HardCapTokens,
+		Remaining:     0,
+		ResetUnix:     reset.Unix(),
+		RetryAfterSec: int(reset.Sub(now).Seconds()),
+	}, nil
 }
 
 // computeOwnerWeight calculates the current fair-share weight for an owner.
@@ -393,13 +508,24 @@ type qosStatus struct {
 }
 
 type upstreamQoSStatus struct {
-	UpstreamID       int64   `json:"upstream_id"`
-	Name             string  `json:"name"`
-	QueueDepth       int     `json:"queue_depth"`
-	InFlight         int     `json:"in_flight"`
-	MaxConcurrent    int     `json:"max_concurrent"`
-	QueueBypass      bool    `json:"queue_bypass"`
-	MaxQueueWaitSecs *int    `json:"max_queue_wait_seconds"`
+	UpstreamID       int64              `json:"upstream_id"`
+	Name             string             `json:"name"`
+	QueueDepth       int                `json:"queue_depth"`
+	InFlight         int                `json:"in_flight"`
+	MaxConcurrent    int                `json:"max_concurrent"`
+	QueueBypass      bool               `json:"queue_bypass"`
+	MaxQueueWaitSecs *int               `json:"max_queue_wait_seconds"`
+	Owners           []ownerQueueStatus `json:"owners"`
+}
+
+// ownerQueueStatus is the per-owner live queue view for the QoS dashboard.
+type ownerQueueStatus struct {
+	OwnerType   string  `json:"owner_type"`
+	OwnerID     int64   `json:"owner_id"`
+	OwnerName   string  `json:"owner_name,omitempty"`
+	Queued      int     `json:"queued"`
+	MinPosition int     `json:"min_position"`
+	MaxWaitSecs float64 `json:"max_wait_seconds"`
 }
 
 // logQos periodically logs queue status (optional, for debugging).

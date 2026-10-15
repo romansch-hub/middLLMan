@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +16,11 @@ import (
 // proxyClient is the HTTP client used for upstream requests. No timeout —
 // streaming responses can be long-lived.
 var proxyClient = &http.Client{}
+
+// queueTimeoutRetryAfterSeconds is the Retry-After hint sent with a 503 queue
+// wait timeout: the queue stayed saturated for the entire max wait, so the
+// client should retry shortly.
+const queueTimeoutRetryAfterSeconds = 1
 
 // hopHeaders are connection-specific headers that must not be forwarded
 // (RFC 7230 §6.1).
@@ -78,9 +84,12 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3b. QoS: hard-cap check, then queue through the dispatcher.
-	retryAfter, err := checkHardCap(r.Context(), s.pool, ownerType, ownerID)
-	if err == nil && retryAfter > 0 {
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+	if rej, err := checkHardCap(r.Context(), s.pool, ownerType, ownerID); err == nil && rej != nil {
+		// Standard rate-limit rejection semantics (Kong/LiteLLM convention).
+		w.Header().Set("Retry-After", strconv.Itoa(rej.RetryAfterSec))
+		w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(rej.Limit, 10))
+		w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(rej.Remaining, 10))
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(rej.ResetUnix, 10))
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{
 			"error": "hard budget cap exceeded",
 		})
@@ -100,7 +109,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !dispatcher.bypass {
-		// Compute fair-share weight and enqueue.
+		// Compute the static fair-share weight and enqueue. The dispatcher
+		// adds the aging bonus dynamically while the request waits, so
+		// long-queued requests gain priority over fresher arrivals.
 		weight := computeOwnerWeight(r.Context(), s.pool, ownerType, ownerID, 0)
 		queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, proxyForward)
 		if err != nil {
@@ -124,6 +135,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		case <-queued.done:
 			// Dispatched — forwardToUpstream already ran.
 		case <-waitCh:
+			// 503 + Retry-After: the queue stayed saturated for the whole max
+			// wait; the client should retry shortly. Kept distinct from a 429
+			// "over a limit" rejection.
+			w.Header().Set("Retry-After", strconv.Itoa(queueTimeoutRetryAfterSeconds))
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "queue wait timeout"})
 			return
 		case <-r.Context().Done():

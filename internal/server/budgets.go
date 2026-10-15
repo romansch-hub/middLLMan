@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"time"
@@ -249,11 +250,76 @@ func (s *Server) qosDashboard(w http.ResponseWriter, r *http.Request) {
 			if d, err := s.qos.getDispatcher(r.Context(), u.UpstreamID); err == nil {
 				u.QueueDepth = d.queueDepth()
 				u.InFlight = d.inFlightCount()
+				u.Owners = d.ownerSnapshot()
 			}
 		}
 		status.Upstreams = append(status.Upstreams, u)
 	}
+	s.resolveOwnerNames(r.Context(), status.Upstreams)
 	writeJSON(w, http.StatusOK, status)
+}
+
+// resolveOwnerNames fills in OwnerName for the per-owner QoS queue entries.
+func (s *Server) resolveOwnerNames(ctx context.Context, upstreams []upstreamQoSStatus) {
+	teamIDs := map[int64]struct{}{}
+	userIDs := map[int64]struct{}{}
+	for _, u := range upstreams {
+		for _, o := range u.Owners {
+			switch o.OwnerType {
+			case "team":
+				teamIDs[o.OwnerID] = struct{}{}
+			case "user":
+				userIDs[o.OwnerID] = struct{}{}
+			}
+		}
+	}
+
+	teamNames := map[int64]string{}
+	if len(teamIDs) > 0 {
+		ids := make([]int64, 0, len(teamIDs))
+		for id := range teamIDs {
+			ids = append(ids, id)
+		}
+		if rows, err := s.pool.Query(ctx, `SELECT id, name FROM teams WHERE id = ANY($1)`, ids); err == nil {
+			for rows.Next() {
+				var id int64
+				var name string
+				if err := rows.Scan(&id, &name); err == nil {
+					teamNames[id] = name
+				}
+			}
+			rows.Close()
+		}
+	}
+	userNames := map[int64]string{}
+	if len(userIDs) > 0 {
+		ids := make([]int64, 0, len(userIDs))
+		for id := range userIDs {
+			ids = append(ids, id)
+		}
+		if rows, err := s.pool.Query(ctx, `SELECT id, email FROM users WHERE id = ANY($1)`, ids); err == nil {
+			for rows.Next() {
+				var id int64
+				var email string
+				if err := rows.Scan(&id, &email); err == nil {
+					userNames[id] = email
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	for i := range upstreams {
+		for j := range upstreams[i].Owners {
+			o := &upstreams[i].Owners[j]
+			switch o.OwnerType {
+			case "team":
+				o.OwnerName = teamNames[o.OwnerID]
+			case "user":
+				o.OwnerName = userNames[o.OwnerID]
+			}
+		}
+	}
 }
 
 var _ = pgx.ErrNoRows

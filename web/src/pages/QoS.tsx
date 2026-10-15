@@ -168,6 +168,32 @@ export default function QoS() {
                   </div>
                 )}
               </dl>
+              {u.owners.length > 0 && (
+                <div className="mt-3 border-t border-white/10 pt-3">
+                  <div className="text-xs uppercase tracking-wide text-slate-500">
+                    Queued by owner
+                  </div>
+                  <ul className="mt-2 space-y-1">
+                    {u.owners.map((o) => (
+                      <li
+                        key={`${o.owner_type}:${o.owner_id}`}
+                        className="flex items-center justify-between gap-2 text-sm"
+                      >
+                        <span className="text-slate-300 truncate">
+                          <span className="text-slate-500 text-xs uppercase mr-1">
+                            {o.owner_type}
+                          </span>
+                          {o.owner_name ?? `#${o.owner_id}`}
+                        </span>
+                        <span className="text-slate-400 whitespace-nowrap">
+                          {o.queued} queued · pos #{o.min_position} · waiting{" "}
+                          {Math.ceil(o.max_wait_seconds)}s
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           ))
         )}
