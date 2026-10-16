@@ -27,9 +27,12 @@ type team struct {
 	// PriorityMultiplier is the team's fair-share tier (v2.5 E3), read from
 	// the team's budget row; PriorityTier is its built-in name ("" = custom
 	// multiplier set via the Budgets page).
-	PriorityMultiplier float64   `json:"priority_multiplier"`
-	PriorityTier       string    `json:"priority_tier"`
-	CreatedAt          time.Time `json:"created_at"`
+	PriorityMultiplier float64 `json:"priority_multiplier"`
+	PriorityTier       string  `json:"priority_tier"`
+	// ModelAllowlist is the v2 model allowlist shared by the team's keys:
+	// NULL (JSON null) = all models allowed.
+	ModelAllowlist []string  `json:"model_allowlist"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type teamRequest struct {
@@ -42,6 +45,8 @@ type teamRequest struct {
 	// PriorityTier is the v2.5 E3 built-in tier (critical/high/normal/low);
 	// empty = leave the tier unchanged.
 	PriorityTier string `json:"priority_tier"`
+	// ModelAllowlist is the v2 model allowlist; nil/empty = all models.
+	ModelAllowlist *[]string `json:"model_allowlist"`
 }
 
 const teamColumns = `t.id, t.name,
@@ -50,7 +55,7 @@ const teamColumns = `t.id, t.name,
 	t.rpm_limit, t.tpm_limit, t.max_parallel_requests, t.rate_limit_shadow,
 	COALESCE((SELECT b.priority_multiplier FROM budgets b
 	          WHERE b.owner_type = 'team' AND b.owner_id = t.id), 1.0),
-	t.created_at`
+	t.model_allowlist, t.created_at`
 
 // validateRateLimits rejects negative rate limits (v2.5 B1); NULL = no limit.
 func validateRateLimits(rpm, tpm *int64) bool {
@@ -123,7 +128,7 @@ func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
 		var t team
 		if err := rows.Scan(&t.ID, &t.Name, &t.MemberCount, &t.KeyCount,
 			&t.RpmLimit, &t.TpmLimit, &t.MaxParallelRequests, &t.RateLimitShadow,
-			&t.PriorityMultiplier, &t.CreatedAt); err != nil {
+			&t.PriorityMultiplier, &t.ModelAllowlist, &t.CreatedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
@@ -163,9 +168,10 @@ func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) {
 
 	var id int64
 	err = s.pool.QueryRow(r.Context(),
-		`INSERT INTO teams (name, rpm_limit, tpm_limit, max_parallel_requests, rate_limit_shadow)
-		 VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+		`INSERT INTO teams (name, rpm_limit, tpm_limit, max_parallel_requests, rate_limit_shadow, model_allowlist)
+		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 		name, req.RPM, req.TPM, req.MaxParallel, req.RateLimitShadow,
+		normalizeAllowlist(req.ModelAllowlist),
 	).Scan(&id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -217,9 +223,11 @@ func (s *Server) updateTeam(w http.ResponseWriter, r *http.Request) {
 
 	tag, err := s.pool.Exec(r.Context(),
 		`UPDATE teams SET name = $1, rpm_limit = $2, tpm_limit = $3,
-		                  max_parallel_requests = $4, rate_limit_shadow = $5
-		 WHERE id = $6`,
-		name, req.RPM, req.TPM, req.MaxParallel, req.RateLimitShadow, id)
+		                  max_parallel_requests = $4, rate_limit_shadow = $5,
+		                  model_allowlist = $6
+		 WHERE id = $7`,
+		name, req.RPM, req.TPM, req.MaxParallel, req.RateLimitShadow,
+		normalizeAllowlist(req.ModelAllowlist), id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
@@ -270,7 +278,7 @@ func (s *Server) getTeam(ctx context.Context, id int64) (*team, error) {
 		`SELECT `+teamColumns+` FROM teams t WHERE t.id = $1`, id,
 	).Scan(&t.ID, &t.Name, &t.MemberCount, &t.KeyCount,
 		&t.RpmLimit, &t.TpmLimit, &t.MaxParallelRequests, &t.RateLimitShadow,
-		&t.PriorityMultiplier, &t.CreatedAt)
+		&t.PriorityMultiplier, &t.ModelAllowlist, &t.CreatedAt)
 	if err != nil {
 		return nil, err
 	}

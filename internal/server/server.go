@@ -16,6 +16,9 @@ import (
 // New builds the root HTTP handler.
 func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	s := &Server{pool: pool, cfg: cfg, qos: newQoSManager(pool), ratelimits: newRateLimiter()}
+	if s.cfg.GuardrailsMaxBodyBytes <= 0 {
+		s.cfg.GuardrailsMaxBodyBytes = config.DefaultGuardrailsMaxBodyBytes
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", health)
 	mux.HandleFunc("POST /api/admin/login", s.adminLogin)
@@ -34,6 +37,7 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 
 	mux.Handle("GET /api/admin/keys", s.requireAdmin(http.HandlerFunc(s.listKeys)))
 	mux.Handle("POST /api/admin/keys", s.requireAdmin(http.HandlerFunc(s.createKey)))
+	mux.Handle("PATCH /api/admin/keys/{id}", s.requireAdmin(http.HandlerFunc(s.updateKey)))
 	mux.Handle("POST /api/admin/keys/{id}/revoke", s.requireAdmin(http.HandlerFunc(s.revokeKey)))
 
 	mux.Handle("GET /api/admin/invitations", s.requireAdmin(http.HandlerFunc(s.listInvitations)))
@@ -50,6 +54,21 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.Handle("DELETE /api/admin/budgets", s.requireAdmin(http.HandlerFunc(s.deleteBudget)))
 	mux.Handle("GET /api/admin/usage", s.requireAdmin(http.HandlerFunc(s.usageStats)))
 	mux.Handle("GET /api/admin/qos", s.requireAdmin(http.HandlerFunc(s.qosDashboard)))
+
+	// Guardrails policies/rules + audit log (v2, docs/plan-v2-guardrails.md).
+	mux.Handle("GET /api/admin/guardrails/policies", s.requireAdmin(http.HandlerFunc(s.listGuardrailPolicies)))
+	mux.Handle("POST /api/admin/guardrails/policies", s.requireAdmin(http.HandlerFunc(s.createGuardrailPolicy)))
+	mux.Handle("PATCH /api/admin/guardrails/policies/{id}", s.requireAdmin(http.HandlerFunc(s.updateGuardrailPolicy)))
+	mux.Handle("DELETE /api/admin/guardrails/policies/{id}", s.requireAdmin(http.HandlerFunc(s.deleteGuardrailPolicy)))
+	mux.Handle("GET /api/admin/guardrails/policies/{id}/rules", s.requireAdmin(http.HandlerFunc(s.listGuardrailRules)))
+	mux.Handle("POST /api/admin/guardrails/policies/{id}/rules", s.requireAdmin(http.HandlerFunc(s.createGuardrailRule)))
+	mux.Handle("PATCH /api/admin/guardrails/rules/{id}", s.requireAdmin(http.HandlerFunc(s.updateGuardrailRule)))
+	mux.Handle("DELETE /api/admin/guardrails/rules/{id}", s.requireAdmin(http.HandlerFunc(s.deleteGuardrailRule)))
+	mux.Handle("GET /api/admin/guardrails/kinds", s.requireAdmin(http.HandlerFunc(s.guardrailKinds)))
+	mux.Handle("POST /api/admin/guardrails/test", s.requireAdmin(http.HandlerFunc(s.testGuardrails)))
+	mux.Handle("GET /api/admin/audit", s.requireAdmin(http.HandlerFunc(s.listAudit)))
+	mux.Handle("GET /api/admin/audit/export", s.requireAdmin(http.HandlerFunc(s.exportAudit)))
+	mux.Handle("GET /api/admin/audit/summary", s.requireAdmin(http.HandlerFunc(s.auditSummary)))
 
 	// Enterprise SSO admin endpoints (gated by license).
 	mux.Handle("GET /api/admin/sso", s.requireAdmin(http.HandlerFunc(s.getSSOSettings)))

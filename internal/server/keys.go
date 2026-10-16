@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -33,9 +34,12 @@ type virtualKey struct {
 	MaxParallelRequests *int64 `json:"max_parallel_requests"`
 	// RateLimitShadow is the v2.5 D1 shadow flag: would-be rate-limit
 	// rejections are logged, the request is allowed.
-	RateLimitShadow bool       `json:"rate_limit_shadow"`
-	CreatedAt       time.Time  `json:"created_at"`
-	RevokedAt       *time.Time `json:"revoked_at"`
+	RateLimitShadow bool `json:"rate_limit_shadow"`
+	// ModelAllowlist is the v2 model allowlist: NULL (JSON null) = all
+	// models allowed.
+	ModelAllowlist []string   `json:"model_allowlist"`
+	CreatedAt      time.Time  `json:"created_at"`
+	RevokedAt      *time.Time `json:"revoked_at"`
 	// Key holds the plaintext key; populated only on creation.
 	Key string `json:"key,omitempty"`
 }
@@ -49,11 +53,25 @@ type createKeyRequest struct {
 	TPM              *int64 `json:"tpm_limit"`
 	MaxParallel      *int64 `json:"max_parallel_requests"`
 	RateLimitShadow  bool   `json:"rate_limit_shadow"`
+	// ModelAllowlist is the v2 model allowlist; nil/empty = all models.
+	ModelAllowlist *[]string `json:"model_allowlist"`
+}
+
+// updateKeyRequest uses pointers for PATCH semantics: nil = unchanged,
+// an empty model_allowlist clears the list (back to all models).
+type updateKeyRequest struct {
+	Label           *string   `json:"label"`
+	RPM             *int64    `json:"rpm_limit"`
+	TPM             *int64    `json:"tpm_limit"`
+	MaxParallel     *int64    `json:"max_parallel_requests"`
+	RateLimitShadow *bool     `json:"rate_limit_shadow"`
+	ModelAllowlist  *[]string `json:"model_allowlist"`
 }
 
 const keyColumns = `k.id, k.label, k.team_id, t.name, k.user_id, usr.email,
 	k.upstream_server_id, u.name, k.rpm_limit, k.tpm_limit,
-	k.max_parallel_requests, k.rate_limit_shadow, k.created_at, k.revoked_at`
+	k.max_parallel_requests, k.rate_limit_shadow, k.model_allowlist,
+	k.created_at, k.revoked_at`
 
 const keyJoins = `FROM virtual_keys k
 	LEFT JOIN teams t ON t.id = k.team_id
@@ -75,7 +93,7 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
 			&k.UserID, &k.UserEmail, &k.UpstreamServerID, &k.UpstreamName,
 			&k.RpmLimit, &k.TpmLimit, &k.MaxParallelRequests, &k.RateLimitShadow,
-			&k.CreatedAt, &k.RevokedAt); err != nil {
+			&k.ModelAllowlist, &k.CreatedAt, &k.RevokedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
@@ -179,10 +197,10 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 
 	var id int64
 	err = s.pool.QueryRow(r.Context(),
-		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id, user_id, rpm_limit, tpm_limit, max_parallel_requests, rate_limit_shadow)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id, user_id, rpm_limit, tpm_limit, max_parallel_requests, rate_limit_shadow, model_allowlist)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
 		encrypted, keyHash, label, req.UpstreamServerID, req.TeamID, req.UserID, req.RPM, req.TPM,
-		req.MaxParallel, req.RateLimitShadow,
+		req.MaxParallel, req.RateLimitShadow, normalizeAllowlist(req.ModelAllowlist),
 	).Scan(&id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -223,6 +241,85 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, k)
 }
 
+// updateKey patches a virtual key (v2: model_allowlist; v2.5 fields also
+// editable). Nil fields are left unchanged; an empty model_allowlist clears
+// the list.
+func (s *Server) updateKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var req updateKeyRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Label == nil && req.RPM == nil && req.TPM == nil &&
+		req.MaxParallel == nil && req.RateLimitShadow == nil && req.ModelAllowlist == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no fields to update"})
+		return
+	}
+	if req.RPM != nil && *req.RPM < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rate limits must be non-negative"})
+		return
+	}
+	if req.TPM != nil && *req.TPM < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rate limits must be non-negative"})
+		return
+	}
+	if req.MaxParallel != nil && *req.MaxParallel < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max_parallel_requests must be non-negative"})
+		return
+	}
+
+	sets := []string{}
+	args := []any{}
+	add := func(column string, value any) {
+		args = append(args, value)
+		sets = append(sets, fmt.Sprintf("%s = $%d", column, len(args)))
+	}
+	if req.Label != nil {
+		label := strings.TrimSpace(*req.Label)
+		if label == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "label must not be empty"})
+			return
+		}
+		add("label", label)
+	}
+	if req.RPM != nil {
+		add("rpm_limit", *req.RPM)
+	}
+	if req.TPM != nil {
+		add("tpm_limit", *req.TPM)
+	}
+	if req.MaxParallel != nil {
+		add("max_parallel_requests", *req.MaxParallel)
+	}
+	if req.RateLimitShadow != nil {
+		add("rate_limit_shadow", *req.RateLimitShadow)
+	}
+	if req.ModelAllowlist != nil {
+		add("model_allowlist", normalizeAllowlist(req.ModelAllowlist))
+	}
+
+	args = append(args, id)
+	query := `UPDATE virtual_keys SET ` + strings.Join(sets, ", ") + fmt.Sprintf(` WHERE id = $%d`, len(args))
+	tag, err := s.pool.Exec(r.Context(), query, args...)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "key not found"})
+		return
+	}
+	k, err := s.getKey(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, k)
+}
+
 // getKey loads one virtual key with its team/user and upstream names.
 func (s *Server) getKey(ctx context.Context, id int64) (*virtualKey, error) {
 	var k virtualKey
@@ -231,7 +328,7 @@ func (s *Server) getKey(ctx context.Context, id int64) (*virtualKey, error) {
 	).Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
 		&k.UserID, &k.UserEmail, &k.UpstreamServerID, &k.UpstreamName,
 		&k.RpmLimit, &k.TpmLimit, &k.MaxParallelRequests, &k.RateLimitShadow,
-		&k.CreatedAt, &k.RevokedAt)
+		&k.ModelAllowlist, &k.CreatedAt, &k.RevokedAt)
 	if err != nil {
 		return nil, err
 	}

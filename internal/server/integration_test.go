@@ -100,7 +100,8 @@ func wipeTestDB(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	_, err := pool.Exec(ctx, `
 		TRUNCATE TABLE usage_events, budgets, team_group_mappings, oidc_settings,
 		             invitations, virtual_keys, sessions, users, teams,
-		             upstream_servers, admins, schema_migrations
+		             upstream_servers, admins, schema_migrations,
+		             guardrail_policies, guardrail_rules, audit_events
 		CASCADE`)
 	if err != nil {
 		// Tables may not exist yet on first run; that's fine.
