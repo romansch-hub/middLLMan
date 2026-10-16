@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import EnterpriseField from "../components/EnterpriseField";
 import {
   createTeam,
   deleteTeam,
@@ -7,6 +8,14 @@ import {
   updateTeam,
   type Team,
 } from "../lib/admin";
+import {
+  createPriorityTier,
+  deletePriorityTier,
+  listPriorityTiers,
+  listTierAudit,
+  type PriorityTier,
+  type TierAuditEntry,
+} from "../lib/enterprise";
 
 const inputClass =
   "mt-1 w-full rounded-md border border-white/10 bg-[#0f1115] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none";
@@ -27,6 +36,14 @@ export default function Teams() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  // v2.5 E3 custom tier management (enterprise, inline-gated below).
+  const [customTiers, setCustomTiers] = useState<PriorityTier[]>([]);
+  const [tierAudit, setTierAudit] = useState<TierAuditEntry[]>([]);
+  const [tierName, setTierName] = useState("");
+  const [tierMultiplier, setTierMultiplier] = useState("1");
+  const [tierReservedSlots, setTierReservedSlots] = useState("0");
+  const [tierSubmitting, setTierSubmitting] = useState(false);
+
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<Team | null>(null);
   const [name, setName] = useState("");
@@ -46,6 +63,14 @@ export default function Teams() {
       setError(e instanceof Error ? e.message : "Failed to load teams.");
     } finally {
       setLoading(false);
+    }
+    // Both 402 without the tier_management license — the section is dimmed.
+    try {
+      setCustomTiers(await listPriorityTiers());
+      setTierAudit(await listTierAudit());
+    } catch {
+      setCustomTiers([]);
+      setTierAudit([]);
     }
   };
 
@@ -138,6 +163,44 @@ export default function Teams() {
     }
   };
 
+  const onCreateTier = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setTierSubmitting(true);
+    try {
+      await createPriorityTier({
+        name: tierName.trim(),
+        multiplier: Number(tierMultiplier) || 1,
+        reserved_slots: Number(tierReservedSlots) || 0,
+      });
+      setTierName("");
+      setTierMultiplier("1");
+      setTierReservedSlots("0");
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create tier.");
+    } finally {
+      setTierSubmitting(false);
+    }
+  };
+
+  const onDeleteTier = async (t: PriorityTier) => {
+    if (
+      !window.confirm(
+        `Delete tier "${t.name}"? Teams assigned to it keep their current multiplier.`,
+      )
+    ) {
+      return;
+    }
+    setError(null);
+    try {
+      await deletePriorityTier(t.id);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete tier.");
+    }
+  };
+
   return (
     <div>
       <div className="flex items-center justify-between">
@@ -193,6 +256,12 @@ export default function Teams() {
                 <option value="high">High (×2)</option>
                 <option value="normal">Normal (×1)</option>
                 <option value="low">Low (×0.5)</option>
+                {customTiers.map((t) => (
+                  <option key={t.id} value={t.name}>
+                    {t.name} (×{t.multiplier})
+                    {t.reserved_slots > 0 ? ` · ${t.reserved_slots} reserved` : ""}
+                  </option>
+                ))}
                 {editing &&
                   editing.priority_tier === "" &&
                   editing.priority_multiplier !== 1 && (
@@ -354,6 +423,168 @@ export default function Teams() {
           </tbody>
         </table>
       </div>
+
+      <EnterpriseField feature="tier_management">
+        <div className="mt-8">
+          <h2 className="text-sm font-medium text-white">Custom tiers</h2>
+          <p className="mt-1 text-sm text-slate-400">
+            Named priority tiers with a fair-share multiplier and a number of
+            reserved concurrency slots. Assign a tier to a team in the form
+            above; the change is applied to the team's budget and audited.
+          </p>
+
+          <form
+            onSubmit={onCreateTier}
+            className="mt-4 grid gap-4 rounded-xl border border-white/10 bg-white/[0.03] p-6 sm:grid-cols-4"
+          >
+            <label className="block text-sm text-slate-400">
+              Name
+              <input
+                type="text"
+                required
+                placeholder="gold"
+                value={tierName}
+                onChange={(e) => setTierName(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="block text-sm text-slate-400">
+              Multiplier
+              <input
+                type="number"
+                step="0.1"
+                min={0}
+                placeholder="1.0"
+                value={tierMultiplier}
+                onChange={(e) => setTierMultiplier(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="block text-sm text-slate-400">
+              Reserved slots
+              <input
+                type="number"
+                min={0}
+                placeholder="0"
+                value={tierReservedSlots}
+                onChange={(e) => setTierReservedSlots(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <div className="flex items-end">
+              <button
+                type="submit"
+                disabled={tierSubmitting}
+                className={buttonClass}
+              >
+                {tierSubmitting ? "Saving…" : "Add tier"}
+              </button>
+            </div>
+          </form>
+
+          <div className="mt-4 overflow-x-auto rounded-xl border border-white/10">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-white/10 text-slate-400">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Name</th>
+                  <th className="px-4 py-3 font-medium">Multiplier</th>
+                  <th className="px-4 py-3 font-medium">Reserved slots</th>
+                  <th className="px-4 py-3 font-medium">Created</th>
+                  <th className="px-4 py-3 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {customTiers.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={5}
+                      className="px-4 py-6 text-center text-slate-500"
+                    >
+                      No custom tiers yet.
+                    </td>
+                  </tr>
+                ) : (
+                  customTiers.map((t) => (
+                    <tr
+                      key={t.id}
+                      className="border-b border-white/5 last:border-0"
+                    >
+                      <td className="px-4 py-3 text-white">{t.name}</td>
+                      <td className="px-4 py-3 text-slate-300">
+                        {t.multiplier}×
+                      </td>
+                      <td className="px-4 py-3 text-slate-300">
+                        {t.reserved_slots}
+                      </td>
+                      <td className="px-4 py-3 text-slate-400">
+                        {formatDate(t.created_at)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <button
+                          onClick={() => onDeleteTier(t)}
+                          className={dangerButtonClass}
+                        >
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <h3 className="mt-6 text-sm font-medium text-white">
+            Tier change audit
+          </h3>
+          <div className="mt-2 overflow-x-auto rounded-xl border border-white/10">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-white/10 text-slate-400">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Team</th>
+                  <th className="px-4 py-3 font-medium">Change</th>
+                  <th className="px-4 py-3 font-medium">Changed by</th>
+                  <th className="px-4 py-3 font-medium">When</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tierAudit.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={4}
+                      className="px-4 py-6 text-center text-slate-500"
+                    >
+                      No tier changes yet.
+                    </td>
+                  </tr>
+                ) : (
+                  tierAudit.map((a) => (
+                    <tr
+                      key={a.id}
+                      className="border-b border-white/5 last:border-0"
+                    >
+                      <td className="px-4 py-3 text-white">
+                        {a.team_name ?? `#${a.team_id}`}
+                      </td>
+                      <td className="px-4 py-3 text-slate-300">
+                        {a.old_multiplier != null
+                          ? `${a.old_multiplier}× → ${a.new_multiplier}×`
+                          : `set to ${a.new_multiplier}×`}
+                      </td>
+                      <td className="px-4 py-3 text-slate-300">
+                        {a.changed_by_name ?? "—"}
+                      </td>
+                      <td className="px-4 py-3 text-slate-400">
+                        {formatDate(a.created_at)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </EnterpriseField>
     </div>
   );
 }

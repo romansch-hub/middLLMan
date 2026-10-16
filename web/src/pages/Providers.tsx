@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
+import EnterpriseField from "../components/EnterpriseField";
 import {
   createProvider,
   deleteProvider,
@@ -6,6 +7,12 @@ import {
   updateProvider,
   type Provider,
 } from "../lib/admin";
+import {
+  createUpstreamBudget,
+  deleteUpstreamBudget,
+  listUpstreamBudgets,
+  type UpstreamBudget,
+} from "../lib/enterprise";
 
 function riskBadge(score: number | null): ReactElement {
   if (score == null) {
@@ -34,10 +41,32 @@ function formatDate(iso: string): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString();
 }
 
+function formatNumber(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function ratioColor(ratio: number): string {
+  if (ratio >= 1) return "bg-red-500";
+  if (ratio >= 0.8) return "bg-amber-500";
+  if (ratio >= 0.5) return "bg-yellow-500";
+  return "bg-emerald-500";
+}
+
 export default function Providers() {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // v2.5 E2 upstream-spend budgets (enterprise, inline-gated below).
+  const [upstreamBudgets, setUpstreamBudgets] = useState<UpstreamBudget[]>([]);
+  const [ubProviderID, setUbProviderID] = useState("");
+  const [ubModel, setUbModel] = useState("");
+  const [ubLimit, setUbLimit] = useState("");
+  const [ubPeriod, setUbPeriod] = useState<"monthly" | "daily">("monthly");
+  const [ubSubmitting, setUbSubmitting] = useState(false);
 
   // Form state: editing holds the provider being edited, null when creating.
   const [editing, setEditing] = useState<Provider | null>(null);
@@ -61,6 +90,12 @@ export default function Providers() {
       setError(e instanceof Error ? e.message : "Failed to load providers.");
     } finally {
       setLoading(false);
+    }
+    // 402 without the upstream_budgets license — the section is dimmed.
+    try {
+      setUpstreamBudgets(await listUpstreamBudgets());
+    } catch {
+      setUpstreamBudgets([]);
     }
   };
 
@@ -186,6 +221,50 @@ export default function Providers() {
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to update quarantine.",
+      );
+    }
+  };
+
+  const onCreateUpstreamBudget = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setUbSubmitting(true);
+    try {
+      await createUpstreamBudget({
+        upstream_server_id: Number(ubProviderID),
+        model: ubModel.trim() !== "" ? ubModel.trim() : undefined,
+        tokens_limit: Number(ubLimit),
+        period: ubPeriod,
+      });
+      setUbProviderID("");
+      setUbModel("");
+      setUbLimit("");
+      setUbPeriod("monthly");
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to create spend budget.",
+      );
+    } finally {
+      setUbSubmitting(false);
+    }
+  };
+
+  const onDeleteUpstreamBudget = async (b: UpstreamBudget) => {
+    if (
+      !window.confirm(
+        `Delete the ${b.period} spend budget for ${b.upstream_name ?? `#${b.upstream_server_id}`}?`,
+      )
+    ) {
+      return;
+    }
+    setError(null);
+    try {
+      await deleteUpstreamBudget(b.id);
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to delete spend budget.",
       );
     }
   };
@@ -442,6 +521,157 @@ export default function Providers() {
           </tbody>
         </table>
       </div>
+
+      <EnterpriseField feature="upstream_budgets">
+        <div className="mt-8">
+          <h2 className="text-sm font-medium text-white">
+            Spend budgets (per provider)
+          </h2>
+          <p className="mt-1 text-sm text-slate-400">
+            Token-spend caps per provider (optionally per model). When the cap
+            is reached, requests are rejected with 429 until the period resets.
+          </p>
+
+          <form
+            onSubmit={onCreateUpstreamBudget}
+            className="mt-4 grid gap-4 rounded-xl border border-white/10 bg-white/[0.03] p-6 sm:grid-cols-5"
+          >
+            <label className="block text-sm text-slate-400">
+              Provider
+              <select
+                required
+                value={ubProviderID}
+                onChange={(e) => setUbProviderID(e.target.value)}
+                className={inputClass}
+              >
+                <option value="">Select…</option>
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block text-sm text-slate-400">
+              Model (optional)
+              <input
+                type="text"
+                placeholder="all models"
+                value={ubModel}
+                onChange={(e) => setUbModel(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="block text-sm text-slate-400">
+              Token limit
+              <input
+                type="number"
+                required
+                min={1}
+                placeholder="1000000"
+                value={ubLimit}
+                onChange={(e) => setUbLimit(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="block text-sm text-slate-400">
+              Period
+              <select
+                value={ubPeriod}
+                onChange={(e) =>
+                  setUbPeriod(e.target.value as "monthly" | "daily")
+                }
+                className={inputClass}
+              >
+                <option value="monthly">Monthly</option>
+                <option value="daily">Daily</option>
+              </select>
+            </label>
+            <div className="flex items-end">
+              <button
+                type="submit"
+                disabled={ubSubmitting}
+                className={buttonClass}
+              >
+                {ubSubmitting ? "Saving…" : "Add budget"}
+              </button>
+            </div>
+          </form>
+
+          <div className="mt-4 overflow-x-auto rounded-xl border border-white/10">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-white/10 text-slate-400">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Provider</th>
+                  <th className="px-4 py-3 font-medium">Model</th>
+                  <th className="px-4 py-3 font-medium">Limit</th>
+                  <th className="px-4 py-3 font-medium">Period</th>
+                  <th className="px-4 py-3 font-medium w-48">Consumption</th>
+                  <th className="px-4 py-3 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {upstreamBudgets.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={6}
+                      className="px-4 py-6 text-center text-slate-500"
+                    >
+                      No spend budgets yet.
+                    </td>
+                  </tr>
+                ) : (
+                  upstreamBudgets.map((b) => {
+                    const ratio = b.usage_ratio ?? 0;
+                    const pct = Math.min(100, ratio * 100);
+                    return (
+                      <tr
+                        key={b.id}
+                        className="border-b border-white/5 last:border-0"
+                      >
+                        <td className="px-4 py-3 text-white">
+                          {b.upstream_name ?? `#${b.upstream_server_id}`}
+                        </td>
+                        <td className="px-4 py-3 text-slate-300">
+                          {b.model ?? "All models"}
+                        </td>
+                        <td className="px-4 py-3 text-slate-300">
+                          {formatNumber(b.tokens_limit)}
+                        </td>
+                        <td className="px-4 py-3 text-slate-300 capitalize">
+                          {b.period}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2">
+                            <div className="h-1.5 w-24 overflow-hidden rounded-full bg-white/10">
+                              <div
+                                className={`h-full ${ratioColor(ratio)}`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="text-xs text-slate-400">
+                              {formatNumber(b.consumed ?? 0)} /{" "}
+                              {formatNumber(b.tokens_limit)} ({pct.toFixed(0)}%)
+                            </span>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            onClick={() => onDeleteUpstreamBudget(b)}
+                            className={dangerButtonClass}
+                          >
+                            Delete
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </EnterpriseField>
     </div>
   );
 }

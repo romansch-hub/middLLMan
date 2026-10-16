@@ -1,4 +1,4 @@
-import { Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes } from "react-router-dom";
 import Landing from "./pages/Landing";
 import Login from "./pages/Login";
 import Overview from "./pages/Overview";
@@ -13,6 +13,15 @@ import SecurityPolicies from "./pages/SecurityPolicies";
 import SecurityAudit from "./pages/SecurityAudit";
 import SecurityCatalog from "./pages/SecurityCatalog";
 import SSO from "./pages/SSO";
+import License from "./pages/License";
+import Admins from "./pages/Admins";
+import Inventory from "./pages/Inventory";
+import Posture from "./pages/Posture";
+import Redteam from "./pages/Redteam";
+import NLPolicies from "./pages/NLPolicies";
+import Intent from "./pages/Intent";
+import Alerts from "./pages/Alerts";
+import Compliance from "./pages/Compliance";
 import Invite from "./pages/Invite";
 import Me from "./pages/Me";
 import UserLogin from "./pages/UserLogin";
@@ -48,7 +57,17 @@ export default function App() {
         <Route path="security/policies" element={<SecurityPolicies />} />
         <Route path="security/audit" element={<SecurityAudit />} />
         <Route path="security/catalog" element={<SecurityCatalog />} />
-        <Route path="sso" element={<SSO />} />
+        <Route path="inventory" element={<Inventory />} />
+        <Route path="posture" element={<Posture />} />
+        <Route path="redteam" element={<Redteam />} />
+        <Route path="policies/nl" element={<NLPolicies />} />
+        <Route path="intent" element={<Intent />} />
+        <Route path="alerts" element={<Alerts />} />
+        <Route path="compliance" element={<Compliance />} />
+        <Route path="settings/sso" element={<SSO />} />
+        <Route path="settings/license" element={<License />} />
+        <Route path="settings/admins" element={<Admins />} />
+        <Route path="sso" element={<Navigate to="/app/settings/sso" replace />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>

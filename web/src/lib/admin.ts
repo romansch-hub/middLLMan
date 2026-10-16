@@ -340,6 +340,11 @@ export type Budget = {
   period: "monthly" | "daily";
   hard_cap_tokens: number | null;
   priority_multiplier: number;
+  // v2.5 E1 reserved minimum share (0 when unset / unlicensed).
+  reserved_share: number;
+  // v2.5 E3 custom tier name assigned via the Teams API (null when the row
+  // carries only a multiplier).
+  priority_tier: string | null;
   shadow: boolean;
   created_at: string;
   consumed?: number;
@@ -358,6 +363,8 @@ export async function createBudget(input: {
   period: "monthly" | "daily";
   hard_cap_tokens?: number;
   priority_multiplier?: number;
+  // v2.5 E1: license-gated server-side (402 without qos_reservations).
+  reserved_share?: number;
   shadow?: boolean;
 }): Promise<Budget> {
   return asJSON(

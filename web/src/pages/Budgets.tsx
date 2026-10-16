@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import EnterpriseField from "../components/EnterpriseField";
 import {
   createBudget,
   deleteBudget,
@@ -55,6 +56,9 @@ export default function Budgets() {
   const [period, setPeriod] = useState<"monthly" | "daily">("monthly");
   const [hardCap, setHardCap] = useState("");
   const [priorityMultiplier, setPriorityMultiplier] = useState("1");
+  // v2.5 E1 reserved minimum share (enterprise, inline-gated). Empty means
+  // "not set" and is never sent — the backend 402s on it without a license.
+  const [reservedShare, setReservedShare] = useState("");
   const [shadow, setShadow] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
@@ -90,6 +94,7 @@ export default function Budgets() {
     setPeriod("monthly");
     setHardCap("");
     setPriorityMultiplier("1");
+    setReservedShare("");
     setShadow(false);
   };
 
@@ -105,6 +110,7 @@ export default function Budgets() {
         period: "monthly" | "daily";
         hard_cap_tokens?: number;
         priority_multiplier?: number;
+        reserved_share?: number;
         shadow?: boolean;
       } = {
         owner_type: ownerType,
@@ -115,6 +121,7 @@ export default function Budgets() {
       if (hardCap !== "") input.hard_cap_tokens = Number(hardCap);
       const mult = Number(priorityMultiplier);
       if (!Number.isNaN(mult)) input.priority_multiplier = mult;
+      if (reservedShare !== "") input.reserved_share = Number(reservedShare);
       if (shadow) input.shadow = true;
       await createBudget(input);
       resetForm();
@@ -272,6 +279,21 @@ export default function Budgets() {
                 className={inputClass}
               />
             </label>
+            <EnterpriseField feature="qos_reservations">
+              <label className="block text-sm text-slate-400">
+                Reserved share (0–1, optional)
+                <input
+                  type="number"
+                  step="0.05"
+                  min={0}
+                  max={1}
+                  placeholder="0.2 = 20% floor"
+                  value={reservedShare}
+                  onChange={(e) => setReservedShare(e.target.value)}
+                  className={inputClass}
+                />
+              </label>
+            </EnterpriseField>
           </div>
           <label className="mt-4 flex items-center gap-2 text-sm text-slate-400">
             <input
@@ -288,7 +310,8 @@ export default function Budgets() {
             with 429 until the period resets. Priority multiplier scales the
             owner's fair-share weight (&gt;1 = higher priority). Token limit 0 =
             unlimited: the budget carries only the priority multiplier. A
-            key's budget wins over its team's.
+            key's budget wins over its team's. Reserved share (enterprise)
+            adds a guaranteed floor to the owner's queue weight.
           </p>
           <div className="mt-6 flex gap-3">
             <button type="submit" disabled={submitting} className={buttonClass}>
@@ -354,6 +377,16 @@ export default function Budgets() {
                     </td>
                     <td className="px-4 py-3 text-slate-300">
                       {b.priority_multiplier.toFixed(1)}×
+                      {b.reserved_share > 0 && (
+                        <span className="ml-1.5 text-indigo-300">
+                          +{b.reserved_share.toFixed(2)} reserved
+                        </span>
+                      )}
+                      {b.priority_tier && (
+                        <span className="ml-1.5 rounded-full bg-indigo-500/15 px-2 py-0.5 text-xs capitalize text-indigo-300">
+                          {b.priority_tier}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       {b.shadow ? (
