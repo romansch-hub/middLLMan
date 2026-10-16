@@ -211,31 +211,81 @@ the new fields (risk/quarantine on Providers; allowlist on Keys and Teams).
 
 ## Milestones
 
+All nine milestones are shipped.
+
 1. **Guardrail engine core** — `internal/guardrails`: `Verdict`/`Finding`/`Rule`/`Engine`,
    scope resolution (global → upstream → team → key), unit tests. No DB, no HTTP yet.
+   *(shipped)*
 2. **Secret + PII + toxicity rule library** — built-in kinds: AWS/GCP/Azure/GitHub/OpenAI/Slack
    tokens, private keys, JWTs, connection strings; emails, phones, SSNs, credit
    cards (Luhn), IBANs, IPs; keyword/heuristic toxicity (request + response
    targets, per v2.5 C1). JSON-aware masking + regex fallback. Unit tests.
+   *(shipped)*
 3. **Injection detector** — heuristic rule set (instruction override, role hijack,
    DAN/jailbreak, obfuscation: base64/hex/rot13/homoglyph/zero-width, delimiter
    attacks, system-prompt extraction). Unit tests with a labeled sample corpus
    seeded from the garak / promptfoo probe sets (v2.5 C2); the corpus pipeline
    is shared with the v3 red-team corpus (`docs/plan-v3-enterprise.md` milestone 4).
+   *(shipped — 44-entry labeled corpus in `internal/guardrails/testdata`)*
 4. **Schema (migration 000006)** — `guardrail_policies`, `guardrail_rules`,
    `audit_events`, upstream risk/quarantine columns, model allowlist columns.
+   *(shipped — see partial unique indexes note below)*
 5. **Policy + audit API** — admin CRUD for policies/rules, kinds catalog, test
-   endpoint, audit query + CSV export. Handlers + tests.
+   endpoint, audit query + CSV export. Handlers + tests. *(shipped)*
 6. **Proxy integration** — body read moved before QoS; allowlist check; request
    guardrails (block/mask/warn); response guardrails (SSE-aware + buffered);
    audit event on every request; quarantine check. Integration tests with
-   `cmd/mockupstream`.
+   `cmd/mockupstream`. *(shipped)*
 7. **Model catalog** — admin unified `/v1/models` aggregation across upstreams,
-   risk flags, quarantine toggle in Providers UI.
+   risk flags, quarantine toggle in Providers UI. *(shipped — hybrid registry +
+   live fetch, see notes below)*
 8. **Security UI** — Security overview, Policies, Audit, Catalog pages; nav
-   section; new fields on Providers/Keys/Teams pages.
+   section; new fields on Providers/Keys/Teams pages. *(shipped)*
 9. **Config + docs** — `MLLM_GUARDRAILS_*` env vars in `.env.example`, README
-   features section, `llms.txt` update, latency benchmark test.
+   features section, `llms.txt` update, latency benchmark test. *(shipped)*
+
+## Implementation notes (shipped)
+
+Decisions made while building M1–M9 that refine the plan above:
+
+- **Audit/header kind vocabulary is the bare kind name** — `email`,
+  `aws_access_key`, `keyword`. Custom rules report their type
+  (`custom_regex`/`keyword`) as the kind. Headers look like
+  `X-middLLMan-Guardrails: masked(email)`.
+- **Migration 000006 uses partial unique indexes** for policy names: a global
+  unique index on `name WHERE scope_id IS NULL`, and a scoped unique index on
+  `(scope_type, scope_id, name) WHERE scope_id IS NOT NULL`. A plain `UNIQUE`
+  treats NULLs as distinct, which would allow duplicate global policy names.
+  Duplicate names surface as HTTP 409 via the Postgres unique violation.
+- **Policy update is a full replace** (name/scope/enabled/priority, like
+  `updateTeam`); rule update is a PATCH merge-then-validate; key update is a
+  PATCH with pointer fields. An empty `model_allowlist` clears the list
+  (normalized to NULL = all models).
+- **Engine is built per request** (no cache): policy edits take effect
+  immediately. Rule compile errors fail open (log + empty engine) by default;
+  `MLLM_GUARDRAILS_FAIL_MODE=closed` rejects with 500 and audits
+  `engine_error`. Policy-load (DB) errors are always 500.
+- **Streaming response masking** (`sseMasker`) frames on all three SSE blank-line
+  forms (`\n\n`, `\r\n\r\n`, `\r\r`) — deliberately broader than
+  `sseUsageParser`'s `\n\n`-only framing — and preserves the original line
+  endings. `data: [DONE]` and non-JSON events pass through. A blocking rule on
+  a streaming response drops the offending event and terminates the stream
+  (headers are already sent). The `X-middLLMan-Guardrails` header is set from
+  the first chunk's verdict only.
+- **Audit writes are deferred and race-safe**: one `audit_events` row per
+  authenticated request, written after the response with
+  `context.WithoutCancel` so client disconnects cannot lose the event;
+  cancellation paths wait for the queued write before returning.
+- **Model catalog is hybrid**: a bounded in-memory registry (max 1000 models
+  per upstream) of models observed in proxied traffic, merged with a live
+  parallel `/v1/models` fetch per upstream (3s timeout, per-upstream error
+  capture). Observed models are flagged `observed: true`.
+- **Performance**: request inspection measured at ~31 ms/MiB (36 MB/s) in
+  `TestInspectRequestLargeBodyPerformance`; the test bound is 500 ms normally
+  and 15 s under `-race` (build-tag `raceDetectorEnabled`).
+- **LEFT JOIN scans use nullable targets** (`*string`/`*bool`) in
+  `loadGuardrailPolicies`/`getGuardrailPolicy` — a policy with zero rules
+  previously broke row scanning.
 
 ## Non-goals for v2
 

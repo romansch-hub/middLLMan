@@ -23,6 +23,7 @@ endpoint through middLLMan — the real upstream API key never leaves the server
 - Invitations: single-use, expiring links; the invited user sets a password and logs in to retrieve their key(s)
 - OpenAI-compatible pass-through proxy: any `/v1/*` request is forwarded to the key's upstream with the real API key; streaming (SSE) supported
 - QoS and budgets: token metering per team/user, classic token budgets, and SLURM-style fair-share priority queues — over-budget owners are deprioritized, never excluded (optional hard cap available)
+- Guardrails and security: scoped policies (global / provider / team / key) with built-in detectors for PII, secrets, prompt injection, and toxicity; actions block, mask, warn, or log on request and response bodies (SSE-aware masking); per-key and per-team model allowlists; provider risk scoring and quarantine; a per-request audit log with CSV export; unified model catalog across providers
 - Modern minimal admin UI (React SPA embedded into the binary)
 - Works with vLLM, Ollama, LiteLLM, llama.cpp server, and other OpenAI-compatible inference servers
 
@@ -83,6 +84,33 @@ deprioritizes them.
 - **Fair-share priority**: as consumption approaches and passes the budget, the owner's priority decays down to a 10% floor. Requests are queued per upstream server and dispatched highest-priority-first, so over-budget owners still get full access when capacity is free and only wait when others contend for the GPUs. Inspired by SLURM fair-share.
 - **Optional hard cap**: an absolute ceiling per team/user; beyond it, requests are rejected with `429` and a `Retry-After` header (classic gateway behavior, off by default).
 
+## Guardrails and security
+
+middLLMan inspects every proxied request and response against admin-managed
+guardrail policies, and records one audit event per request.
+
+- **Policies and rules**: a policy is scoped (global, provider, team, or
+  virtual key) and holds rules. Built-in detectors cover PII (emails, phones,
+  SSNs, credit cards, IBANs, IPs), secrets (AWS/GCP/Azure/GitHub/OpenAI/Slack
+  tokens, private keys, JWTs, connection strings), prompt injection/jailbreak,
+  and toxicity; custom regex and keyword rules are supported too.
+- **Actions**: `block` (403), `mask` (rewrite the body — JSON-aware for
+  requests, per-SSE-event for streaming responses), `warn` (allow + audit),
+  `log`. Request-side actions run before rate limiting and QoS queueing, so
+  blocked traffic never burns a queue slot.
+- **Model allowlists**: per virtual key, with per-team fallback (the key's
+  list wins when set); empty means all models.
+- **Provider risk**: risk score (0–100), notes, and a quarantine flag that
+  rejects all traffic to a provider with 503.
+- **Audit log**: verdict (allowed/warned/masked/blocked), matched rules,
+  owner, provider, and token usage per request — filterable in the UI and
+  exportable as CSV. Findings never store the matched secret material.
+- **Fail mode**: guardrail engine errors fail open by default (allow + log);
+  set `MLLM_GUARDRAILS_FAIL_MODE=closed` to reject instead.
+
+See [docs/plan-v2-guardrails.md](docs/plan-v2-guardrails.md) for the full
+design.
+
 ## Quick start
 
 ### Development (Docker)
@@ -129,6 +157,8 @@ see `.env.example`):
 | `MLLM_ENCRYPTION_KEY` | generated key file | Base64-encoded 32-byte key; encrypts virtual keys and upstream API keys at rest |
 | `MLLM_LICENSE` | — | Enterprise license string (alternative: `MLLM_LICENSE_FILE`) |
 | `MLLM_LICENSE_FILE` | — | Path to a file containing the enterprise license |
+| `MLLM_GUARDRAILS_FAIL_MODE` | `open` | `closed` rejects requests when the guardrail engine errors (default: allow + log) |
+| `MLLM_GUARDRAILS_MAX_BODY_BYTES` | `10485760` (10 MiB) | Bodies over the cap are proxied and metered but not inspected |
 
 TLS is terminated at a reverse proxy in front of the app; middLLMan itself
 listens on plain HTTP internally.

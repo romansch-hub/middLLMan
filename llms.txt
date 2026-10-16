@@ -1,6 +1,6 @@
 # middLLMan
 
-> A self-hosted middleman between AI inference servers and your users: an AI inference proxy with virtual API keys, teams, invite-based onboarding, token metering, budgets, and fair-share QoS queueing.
+> A self-hosted middleman between AI inference servers and your users: an AI inference proxy with virtual API keys, teams, invite-based onboarding, token metering, budgets, fair-share QoS queueing, and guardrails.
 
 middLLMan is a self-hosted AI inference proxy with API key management, written
 in Go (stdlib net/http + pgx/v5) with a React SPA frontend and PostgreSQL
@@ -10,15 +10,21 @@ link. Users log in, retrieve their virtual key, and call any OpenAI-compatible
 endpoint through middLLMan with streaming (SSE) pass-through; the real
 upstream API key never leaves the server. Token usage is metered per request
 and attributed to the key's owner. Budgets and SLURM-style fair-share priority
-queues ensure over-budget owners are deprioritized, never excluded. The
-project uses an open-core model: an OSS edition and an Enterprise edition
-(Entra ID SSO, personal user-specific keys) unlocked by an Ed25519-signed
-license. v1 is complete (all 13 milestones done).
+queues ensure over-budget owners are deprioritized, never excluded. Guardrail
+policies (scoped global/provider/team/key) inspect requests and responses for
+PII, secrets, prompt injection, and toxicity — blocking, masking (SSE-aware),
+warning, or logging — with per-request audit events, model allowlists, provider
+risk scoring/quarantine, and a unified model catalog. The project uses an
+open-core model: an OSS edition and an Enterprise edition (Entra ID SSO,
+personal user-specific keys) unlocked by an Ed25519-signed license. v1 is
+complete (all 13 milestones done); v2 guardrails are complete (all 9
+milestones done).
 
 ## Docs
 
 - [README.md](README.md): Project overview, features, how it works, quick start (dev + production Docker), configuration, architecture, and development setup
 - [docs/plan.md](docs/plan.md): Full v1 plan — decisions, data model, core flows, HTTP API surface, QoS/budgets design, security notes, and milestones
+- [docs/plan-v2-guardrails.md](docs/plan-v2-guardrails.md): Full v2 guardrails plan — Lasso OSS parity map, engine design, schema, API, UI, shipped implementation notes
 
 ## Source
 
@@ -33,6 +39,7 @@ license. v1 is complete (all 13 milestones done).
 - [internal/migrations/sql/000003_oidc.sql](internal/migrations/sql/000003_oidc.sql): OIDC settings + team_group_mappings (enterprise SSO)
 - [internal/migrations/sql/000004_usage_events.sql](internal/migrations/sql/000004_usage_events.sql): Token metering — usage_events table with owner/upstream/key indexes
 - [internal/migrations/sql/000005_budgets_qos.sql](internal/migrations/sql/000005_budgets_qos.sql): Budgets table + upstream QoS columns (max_concurrent_requests, queue_bypass, max_queue_wait_seconds)
+- [internal/migrations/sql/000006_guardrails.sql](internal/migrations/sql/000006_guardrails.sql): v2 guardrails — guardrail_policies, guardrail_rules, audit_events, upstream risk/quarantine columns, model allowlist columns
 - [internal/server/server.go](internal/server/server.go): HTTP router — health, admin CRUD, user auth, SSO, proxy, embedded SPA
 - [internal/server/admin.go](internal/server/admin.go): Admin login/logout/me, session cookie helpers, requireAdmin middleware
 - [internal/server/upstreams.go](internal/server/upstreams.go): Upstream server CRUD with encrypted API keys and QoS settings
@@ -44,6 +51,9 @@ license. v1 is complete (all 13 milestones done).
 - [internal/server/metering.go](internal/server/metering.go): Token usage recording, SSE-aware parsing, prompt/completion estimation
 - [internal/server/qos.go](internal/server/qos.go): QoS dispatcher — per-upstream priority queues, fair-share weights with aging, concurrency limiting
 - [internal/server/budgets.go](internal/server/budgets.go): Budget CRUD, hard cap (429 + Retry-After), usage stats, QoS dashboard
+- [internal/guardrails/](internal/guardrails/): v2 guardrail engine — rule registry, built-in detectors (PII/secrets/injection/toxicity), JSON-aware + SSE-aware masking, scope resolution, labeled injection corpus
+- [internal/server/guardrails.go](internal/server/guardrails.go): v2 admin API — policy/rule CRUD, kinds catalog, dry-run test endpoint, audit query/CSV export/summary, key model-allowlist PATCH
+- [internal/server/catalog.go](internal/server/catalog.go): v2 unified model catalog — live /v1/models fetch merged with proxy-observed model registry, risk flags
 - [internal/server/license.go](internal/server/license.go): License status loading, admin endpoint, requireFeature gate (402)
 - [internal/server/sso.go](internal/server/sso.go): Entra ID SSO — login redirect, callback, ID token validation, JIT user provisioning
 - [internal/server/sso_admin.go](internal/server/sso_admin.go): Admin CRUD for OIDC settings and group-to-team mappings
@@ -61,7 +71,7 @@ license. v1 is complete (all 13 milestones done).
 - [web/src/App.tsx](web/src/App.tsx): Routes — landing, login, invite redeem, user login, /me, protected /app dashboard
 - [web/src/lib/auth.tsx](web/src/lib/auth.tsx): Admin auth context (session check, login, logout)
 - [web/src/lib/userAuth.tsx](web/src/lib/userAuth.tsx): End-user auth context
-- [web/src/lib/admin.ts](web/src/lib/admin.ts): Admin API client (upstreams, teams, keys, invitations)
+- [web/src/lib/admin.ts](web/src/lib/admin.ts): Admin API client (upstreams, teams, keys, invitations, budgets, QoS, guardrails, audit, model catalog)
 - [web/src/lib/user.ts](web/src/lib/user.ts): User API client (login, me, keys)
 - [web/src/lib/api.ts](web/src/lib/api.ts): Shared fetch wrapper with credentials
 - [web/src/pages/Landing.tsx](web/src/pages/Landing.tsx): Public landing page (admin login, redeem invite, SSO login)
@@ -74,11 +84,16 @@ license. v1 is complete (all 13 milestones done).
 - [web/src/pages/Teams.tsx](web/src/pages/Teams.tsx): Team management
 - [web/src/pages/Keys.tsx](web/src/pages/Keys.tsx): Virtual key management (team + personal)
 - [web/src/pages/Invitations.tsx](web/src/pages/Invitations.tsx): Invitation management
-- [web/src/components/DashboardLayout.tsx](web/src/components/DashboardLayout.tsx): Admin dashboard shell (nav, logout)
+- [web/src/pages/SecurityOverview.tsx](web/src/pages/SecurityOverview.tsx): Guardrail overview — 24h verdict cards, top rules/owners, provider risk with quarantine toggles
+- [web/src/pages/SecurityPolicies.tsx](web/src/pages/SecurityPolicies.tsx): Guardrail policy + rule CRUD and dry-run test panel
+- [web/src/pages/SecurityAudit.tsx](web/src/pages/SecurityAudit.tsx): Audit log viewer — filters, pagination, CSV export
+- [web/src/pages/SecurityCatalog.tsx](web/src/pages/SecurityCatalog.tsx): Unified model catalog across providers
+- [web/src/components/VerdictBadge.tsx](web/src/components/VerdictBadge.tsx): Shared audit verdict badge
+- [web/src/components/DashboardLayout.tsx](web/src/components/DashboardLayout.tsx): Admin dashboard shell (nav incl. Security section, logout)
 
 ## Configuration
 
-- [.env.example](.env.example): Environment variables — listen address, database URL, admin credentials, cookie secure, encryption key, enterprise license
+- [.env.example](.env.example): Environment variables — listen address, database URL, admin credentials, cookie secure, encryption key, enterprise license, guardrails fail mode + inspection size cap
 - [docker-compose.yml](docker-compose.yml): Development setup — PostgreSQL 16 plus the app via `go run` with module cache volume
 - [docker-compose.prod.yml](docker-compose.prod.yml): Production setup — multi-stage Docker build with distroless runtime
 - [Dockerfile](Dockerfile): Multi-stage build — Node SPA build → Go binary (CGO_ENABLED=0) → distroless static image (nonroot)
