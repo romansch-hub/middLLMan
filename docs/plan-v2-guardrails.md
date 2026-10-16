@@ -18,7 +18,7 @@ backends" — and is spelled out below.
 | Plugin-based gateway fronting many backends, unified discovery, guardrails applied consistently to all traffic | Already the core product (many upstreams behind `/v1/*`, virtual keys). Adds: unified model catalog across upstreams + per-key/per-team model allowlists (the LLM analog of tool allowlists) | partial — extend |
 | Basic guardrail: secret/token masking (12 built-in patterns) in requests and responses | **Secret masking guardrail**: regex library for cloud/provider API keys, tokens, private keys, JWTs, connection strings; rewrites request bodies, masks responses | new |
 | Presidio guardrail: PII detection & masking | **PII guardrail**: Go-native (stdlib-only) detection + masking of emails, phones, SSNs, credit cards (Luhn-checked), IBANs, IPs. No Python/Presidio sidecar — see Decisions | new |
-| Lasso guardrail: prompt-injection / jailbreak / harmful-content detection (paid API; OSS parity = local heuristics) | **Injection guardrail**: local heuristic detector — instruction override, role hijack, DAN-style jailbreaks, encoding obfuscation (base64/hex/rot13/homoglyph/zero-width), delimiter attacks, system-prompt extraction. Actions: block / warn / log | new |
+| Lasso guardrail: prompt-injection / jailbreak / harmful-content detection (paid API; OSS parity = local heuristics) | **Injection guardrail**: local heuristic detector — instruction override, role hijack, DAN-style jailbreaks, encoding obfuscation (base64/hex/rot13/homoglyph/zero-width), delimiter attacks, system-prompt extraction, toxicity/harmful content (keyword/heuristic). Actions: block / warn / log | new |
 | Security Scanner: server reputation scoring (GitHub/NPM/Smithery), tool-description scanning, auto-block by risk threshold | **Upstream risk assessment**: per-upstream risk score + quarantine toggle, computed signals (TLS, auth required, reachable, model inventory anomalies) + admin-set score/notes; model-level risk flags in the catalog | new |
 | Dashboard: all servers in one interface, risk scores, real-time status, performance metrics | **Security pages**: upstream risk table + health, model catalog, live guardrail event feed, per-owner consumption | new |
 | Audit logging: detailed logs of every request/response per guardrail; tool-usage tracking | **Audit log**: every proxied request recorded with verdict (allowed/masked/blocked/warned), matched rules, owner, key, upstream, tokens, latency; filterable UI + CSV export | new |
@@ -44,7 +44,7 @@ backends" — and is spelled out below.
 ## Architecture
 
 ```
-client ── Bearer mllm_… ──► middLLMan ──► guardrails (request) ──► QoS queue
+client ── Bearer mllm_… ──► middLLMan ──► guardrails (request) ──► rate limits (v2.5) ──► QoS queue
                                                               │
                               ┌─────────────────────────────┘
                               ▼
@@ -62,10 +62,10 @@ Proxy path changes in `internal/server/proxy.go`:
 1. Auth (unchanged) → 2. read request body (moved up from `forwardToUpstream`)
    → 3. **model allowlist check** (403 on non-allowed model) → 4. **request
    guardrails** (block → 403 + audit; mask → rewrite body; warn → audit) →
-   5. hard-cap + QoS queue (unchanged; the queue closure captures the
-   rewritten body) → 6. forward (`forwardToUpstream` now takes the pre-read
-   body) → 7. **response guardrails** → 8. audit event insert (every request)
-   alongside the existing usage recording.
+   5. rate limits (v2.5 B1/B2) → hard-cap + QoS queue (the queue closure
+   captures the rewritten body) → 6. forward (`forwardToUpstream` now takes
+   the pre-read body) → 7. **response guardrails** → 8. audit event insert
+   (every request) alongside the existing usage recording.
 
 The guardrail engine (`internal/guardrails`):
 
@@ -74,7 +74,7 @@ type Verdict int // VerdictAllow, VerdictWarn, VerdictMask, VerdictBlock
 
 type Finding struct {
     RuleID   int64
-    RuleType string // "secret" | "pii" | "injection" | "custom_regex" | "keyword"
+    RuleType string // "secret" | "pii" | "injection" | "toxicity" | "custom_regex" | "keyword"
     Kind     string // e.g. "aws_access_key", "email", "prompt_injection"
     Detail   string // human-readable, no raw secret material
     Span     [2]int // byte offsets in the inspected text (for masking)
@@ -111,7 +111,7 @@ CREATE TABLE guardrail_policies (
 CREATE TABLE guardrail_rules (
     id          BIGSERIAL PRIMARY KEY,
     policy_id   BIGINT NOT NULL REFERENCES guardrail_policies(id) ON DELETE CASCADE,
-    type        TEXT NOT NULL CHECK (type IN ('secret','pii','injection','custom_regex','keyword')),
+    type        TEXT NOT NULL CHECK (type IN ('secret','pii','injection','toxicity','custom_regex','keyword')),
     kind        TEXT,                -- built-in kind, e.g. 'aws_access_key', 'email'; NULL for custom
     pattern     TEXT,                -- regex/keyword for custom rules
     target      TEXT NOT NULL CHECK (target IN ('request','response','both')),
@@ -213,12 +213,15 @@ the new fields (risk/quarantine on Providers; allowlist on Keys and Teams).
 
 1. **Guardrail engine core** — `internal/guardrails`: `Verdict`/`Finding`/`Rule`/`Engine`,
    scope resolution (global → upstream → team → key), unit tests. No DB, no HTTP yet.
-2. **Secret + PII rule library** — built-in kinds: AWS/GCP/Azure/GitHub/OpenAI/Slack
+2. **Secret + PII + toxicity rule library** — built-in kinds: AWS/GCP/Azure/GitHub/OpenAI/Slack
    tokens, private keys, JWTs, connection strings; emails, phones, SSNs, credit
-   cards (Luhn), IBANs, IPs. JSON-aware masking + regex fallback. Unit tests.
+   cards (Luhn), IBANs, IPs; keyword/heuristic toxicity (request + response
+   targets, per v2.5 C1). JSON-aware masking + regex fallback. Unit tests.
 3. **Injection detector** — heuristic rule set (instruction override, role hijack,
    DAN/jailbreak, obfuscation: base64/hex/rot13/homoglyph/zero-width, delimiter
-   attacks, system-prompt extraction). Unit tests with a labeled sample corpus.
+   attacks, system-prompt extraction). Unit tests with a labeled sample corpus
+   seeded from the garak / promptfoo probe sets (v2.5 C2); the corpus pipeline
+   is shared with the v3 red-team corpus (`docs/plan-v3-enterprise.md` milestone 4).
 4. **Schema (migration 000006)** — `guardrail_policies`, `guardrail_rules`,
    `audit_events`, upstream risk/quarantine columns, model allowlist columns.
 5. **Policy + audit API** — admin CRUD for policies/rules, kinds catalog, test
@@ -245,7 +248,7 @@ the new fields (risk/quarantine on Providers; allowlist on Keys and Teams).
 - SIEM export / webhook notifications for audit events — possible enterprise
   gate later
 - Per-request guardrail overrides by end users (admin-managed only)
-- Rate limiting (still a non-goal, as in v1)
+- Rate limiting — shipped in v1.x (v2.5 Milestone B); not a v2 item
 
 ## Open questions
 

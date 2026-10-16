@@ -39,7 +39,9 @@ features the market sells as enterprise tiers for the v3 gates.
 | Shadow mode edition | **OSS.** `shadow` flag on budgets and rate limits: evaluate, log the would-be verdict, allow | Agent Router ships QuotaPolicy shadow mode in its OSS line; it is the safe-rollout mechanism, not a premium control. Resolves digest open question 3 |
 | Per-key budgets edition | Mechanism (budget row with `owner_type='key'`, key wins over team) ships **OSS**; enterprise gates per-key management surface (key-level budget editing for personal keys, per-key dashboards for all keys) | LiteLLM OSS does per-key limits; the open-core line is *management at scale*, not the mechanism. Resolves the rec-5/digest tension in the research docs |
 | Reserved minimums + upstream-spend budget | **Enterprise** (v3 gates `qos_reservations`, `upstream_budgets`) | Fair-share gives no floor and nothing caps platform spend on a provider; both are "pay for a guarantee" features — where the market puts them (Portkey/Kong pricing tiers, Agent Router QuotaPolicy as platform policy) |
-| Priority tiers | `priority_multiplier` already exists per budget (`budgets.go`); expose named tiers (free/standard/priority) on teams **OSS**; tier *assignment management + audit* is the enterprise gate (`tier_management`) | SLURM QOS factor already implemented; selling it as tiers is the commercial packaging |
+| Priority tiers | Admin assigns a named tier to a team at creation; the tier writes `priority_multiplier` on the team's budget row (field exists — no schema change). Tier *assignment* ships **OSS**; custom tier definitions, reserved slots, and tier-change audit are the enterprise gate (`tier_management`). Definitions and semantics in Milestone E | The SLURM QOS factor is already implemented: the admin's lever is the tier, the engine's lever is the multiplier. Assigning a tier is a basic admin action, so it is OSS; managing tiers at scale is the commercial packaging |
+| Request-level priority | **Not adopted.** Priority is a property of the owner (team, later per-key), admin-assigned — never a caller-declared per-request header. Possible later as an admin-set per-key override bounded by the key's tier ceiling | LiteLLM's caller-supplied `priority` field exists but is a foot-gun: every client claims "high" and the field becomes noise |
+| Two-unit limiting | **TPM primary, RPM secondary.** Tokens measure GPU work (a 100k-token completion holds a slot far longer than a 100-token one); requests measure overhead (proxy CPU, connection setup). TPM is the main limiter; RPM is a cheap anti-flood guard | A flood of tiny requests can still saturate slots even under a TPM cap. LiteLLM ships both `rpm_limit` and `tpm_limit` — same split |
 | Not adopting (for now) | Semantic caching, cross-provider failover/routing, MCP pass-through, hallucination detection, red teaming in OSS | Caching needs an embeddings dependency and failover contradicts the one-upstream-per-key model (gateway doc implications 3 and 6 — v3 candidates); MCP pass-through is v2's open question; hallucination detection needs a model sidecar; red teaming is v3-enterprise per `docs/plan-v3-enterprise.md` |
 
 ## Milestone A — Fix and productize the QoS core (v1.x, OSS)
@@ -59,9 +61,9 @@ fast" and "how many at once".
 
 | # | Improvement | Industry reference | Where | Effort |
 |---|---|---|---|---|
-| B1 | **Per-key RPM/TPM sliding-window token buckets.** Reject with 429 + `Retry-After` + `X-RateLimit-*`. Admission uses token estimates; exact tokens charged post-response. Key first, team fallback | LiteLLM `rpm_limit`/`tpm_limit` + ITPM/OTPM; Portkey per-minute token limits; Higress `ai-token-rate-limit`; Kong AI Rate Limiting Advanced; QoS rec 2 | New `internal/server/ratelimit.go` + pre-queue check in `proxy.go` next to `checkHardCap` | M |
+| B1 | **Per-key TPM/RPM buckets — TPM primary, RPM secondary (see Decisions).** Sliding-window tokens-per-minute as the main limiter (tokens = GPU work) and requests-per-minute as an anti-flood guard (requests = overhead). Reject with 429 + `Retry-After` + `X-RateLimit-*`. Admission uses token estimates; exact tokens charged post-response. Key first, team fallback | LiteLLM `rpm_limit`/`tpm_limit` + ITPM/OTPM; Portkey per-minute token limits; Higress `ai-token-rate-limit`; Kong AI Rate Limiting Advanced; QoS rec 2 | New `internal/server/ratelimit.go` + pre-queue check in `proxy.go` next to `checkHardCap` | M |
 | B2 | **Per-key concurrency caps** (`max_parallel_requests` analog): count in-flight requests per owner in the dispatcher; over cap → 429 + `Retry-After` | LiteLLM `max_parallel_requests`; QoS rec 4 | `internal/server/qos.go` (in-flight map by owner), `proxy.go` admission | M |
-| B3 | **Per-key budgets with team fallback.** `budgets.owner_type` gains `'key'`; key row wins over the team row (mirror of the v2 policy scope precedence) | LiteLLM per-key `max_budget`; Bifrost per-virtual-key budgets; QoS rec 5 | `internal/server/budgets.go`, `qos.go` `getBudget`, migration (new `00000N`), UI field on Keys | M |
+| B3 | **Per-key budgets with team fallback.** `budgets.owner_type` gains `'key'`; key row wins over the team row (mirror of the v2 policy scope precedence) | LiteLLM per-key `max_budget`; Bifrost per-virtual-key budgets; QoS rec 5 | `internal/server/budgets.go`, `qos.go` `getBudget`, migration `000007_qos_parity.sql` (alters the `budgets.owner_type` CHECK to add `'key'`; the same migration carries the B1 limit settings and D1 `shadow` columns), UI field on Keys | M |
 
 ## Milestone C — v2 guardrails deltas (OSS; folds into the v2 milestone list)
 
@@ -84,7 +86,7 @@ Pangea recipes direction; guardrails doc implication 9) and NER-based PII
 
 | # | Improvement | Industry reference | Where | Effort |
 |---|---|---|---|---|
-| D1 | **`shadow` flag on budgets and rate limits**: evaluate, log the would-be verdict (audit/usage view), allow the request | Agent Router QuotaPolicy shadow mode; QoS rec 8 | `internal/server/budgets.go`, new `ratelimit.go`, `proxy.go` log-and-allow path | M |
+| D1 | **`shadow` flag on budgets and rate limits**: evaluate, log the would-be verdict (audit/usage view), allow the request | Agent Router QuotaPolicy shadow mode; QoS rec 8 | `internal/server/budgets.go`, new `ratelimit.go`, `proxy.go` log-and-allow path; `shadow` columns in migration `000007_qos_parity.sql` | M |
 
 ## Milestone E — Enterprise QoS differentiators (v3 gates)
 
@@ -94,11 +96,42 @@ Pre-staged so Milestones A–D build toward them, but license-gated.
 |---|---|---|---|---|
 | E1 | **Reserved minimum share per owner** — a floor whales cannot crowd out; a reservation term in `computeWeight` alongside fair-share decay | SLURM QOS/partition shares; QoS rec 9 | `qos_reservations` | L |
 | E2 | **Upstream-spend budget** — per-upstream (optionally per-model) token budget for what the *platform* may spend; distinct from per-tenant budgets | Agent Router QuotaPolicy; QoS rec 10 | `upstream_budgets` | M |
-| E3 | **Priority-tier management** — named tiers over `priority_multiplier` with assignment UI, change audit; tier field on teams ships OSS (QoS rec 6) | Portkey/Kong pricing tiers; SLURM QOS | `tier_management` | M |
+| E3 | **Priority-tier management** — admin assigns a named tier at team creation (**OSS**; writes `priority_multiplier` on the team's budget row). Enterprise adds custom tier definitions, reserved slots, and tier-change audit. Definitions and semantics below | Portkey/Kong pricing tiers; SLURM QOS | `tier_management` (custom tiers, reserved slots, audit — assignment itself is OSS) | M |
+
+### Priority tier definitions (E3)
+
+| Tier | Multiplier | Semantics |
+|---|---|---|
+| Critical ("always first") | 10 | Always at the head of the queue |
+| High | 2 | |
+| Normal | 1 | default |
+| Low | 0.5 | Deprioritized — but never starved |
+
+Semantics (decided 2026-10-15 with the product owner):
+
+1. **No preemption.** "Always first" means first in line, not instant. An
+   in-flight request always completes — a request cannot be un-sent to an
+   upstream, and killing one mid-stream wastes the GPU work and breaks the
+   client. Critical teams jump the queue but still respect
+   `max_concurrent_requests`.
+2. **Fair-share modulates within a tier.** Weight = fairShare × tier, so a
+   critical team at 3× budget is deprioritized relative to critical teams
+   under budget. Tiers keep owners *relative*; absolute isolation is reserved
+   slots (E1, enterprise).
+3. **Low is not "never".** The 0.01 weight floor plus the aging bonus (A1)
+   guarantee a low-tier request eventually gets served. Anti-starvation is a
+   feature, not a bug.
+
+Storage: the tier is the `priority_multiplier` on the team's budget row — no
+schema change. Keys inherit their team's tier; a per-key override rides B3.
+The UI surface is the tier select on the Teams form (see
+`docs/plan-ui.md`).
 
 License flags follow the `docs/plan-v3-enterprise.md` convention
-(`cmd/licensor` already issues arbitrary feature lists; the v3 migration file
-numbering continues after `000007`).
+(`cmd/licensor` already issues arbitrary feature lists). Migration numbering:
+v2 guardrails = `000006_guardrails.sql`, this plan's B/D migration =
+`000007_qos_parity.sql`, v3 enterprise = `000008_enterprise.sql`
+(`docs/plan-v3-enterprise.md`).
 
 ## Industry-standard conformance map
 
@@ -112,7 +145,7 @@ numbering continues after `000007`).
 | Queue-instead-of-reject | Kong throttling "waiting room" | Fair-share queue (stronger: weighted, not just delayed) | Keep; A1 makes it actually fair; A3 makes it visible |
 | SLURM-style fair-share (deprioritize, never exclude) | SLURM multifactor priority | `computeWeight` — but aging inert | A1 (the differentiator, fixed) |
 | Shadow mode for policy rollout | Agent Router QuotaPolicy | None | D1 |
-| Reserved minimums / tiers | SLURM QOS; Portkey/Kong pricing tiers | `priority_multiplier` field exists, unused as tiers | E3, E1 |
+| Reserved minimums / tiers | SLURM QOS; Portkey/Kong pricing tiers | `priority_multiplier` field exists; named tiers land with E3 (assignment OSS, definitions above) | E3, E1 |
 | Platform-side upstream-spend budget | Agent Router QuotaPolicy | None | E2 |
 | Toxicity guardrail | Every guardrail vendor | Rule set omits it | C1 |
 | In-process, no-sidecar guardrails | middLLMan v2 plan (validated by market) | Planned | C3 (as scoped) |
@@ -129,8 +162,8 @@ E1–E3                        [v3 enterprise gates, built after v2]
 
 A1 and A2 are small and make the queue correct and observable before new
 limiters land on top of it. B1–B3 are the "per-key QoS" bundle — one
-migration, one admission-check site, one UI pass. D1 rides the same policy
-machinery. E-items are deliberately last: they depend on the per-key model
+migration (`000007_qos_parity.sql`), one admission-check site, one UI pass.
+D1 rides the same policy machinery. E-items are deliberately last: they depend on the per-key model
 (B3) and the fixed weight function (A1).
 
 ## Success criteria
@@ -145,6 +178,9 @@ machinery. E-items are deliberately last: they depend on the per-key model
 - The fair-share story is visible end-to-end: dashboard shows per-owner
   position/weight/wait (A3), README/llms.txt document the model as the
   differentiator.
+- A critical-tier team's queued request is dispatched before a normal-tier
+  team's queued request when a slot frees, and a low-tier request is
+  eventually served (E3).
 
 ## Non-goals for v2.5
 
@@ -157,6 +193,10 @@ machinery. E-items are deliberately last: they depend on the per-key model
 - Red teaming in OSS (v3 enterprise per `docs/plan-v3-enterprise.md`)
 - Dollar-cost attribution dashboards (token metering exists; price tables are
   a later add-on)
+- Caller-declared request-level priority (LiteLLM's `priority` field) —
+  deliberately not adopted; see Decisions
+- Cost-aware tie-breaking within equal weight (prefer smaller estimated
+  prompts to reduce head-of-line blocking) — cheap later refinement, not v2.5
 
 ## Open questions
 

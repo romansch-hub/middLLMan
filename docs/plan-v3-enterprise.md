@@ -47,7 +47,7 @@ it is stated as such in the UI and docs.
 | Alerts | Async forwarder worker; webhook POST, 3 retries with exponential backoff, per-channel event filters, last-fired tracking; Slack-compatible payload shape | Never blocks or slows the proxy; SIEM ingestion is the same channel type |
 | Compliance reports | Generated on demand from the DB (no stored artifacts); JSON + CSV + printable HTML; framework templates are static mappings shipped in the binary | Regeneration is cheap; no storage lifecycle to manage; audit log is the single source of truth |
 | License checks in hot path | `license.Status` cached on the Server with a 60s TTL; `requireFeature` middleware unchanged (402) | `LoadStatus` re-verifies Ed25519 per call — fine for admin APIs, wasteful per proxied request |
-| Migration | One `000007_enterprise.sql` (after v2's `000006_guardrails.sql`) | Follows the embedded-migration convention |
+| Migration | One `000008_enterprise.sql` (after v2's `000006_guardrails.sql` and v2.5's `000007_qos_parity.sql`) | Follows the embedded-migration convention |
 
 ## Editions (updated)
 
@@ -58,7 +58,9 @@ it is stated as such in the UI and docs.
 | Personal (user-specific) keys | — | Yes |
 | End-user login | Password via invitation | Password via invitation or Entra ID SSO |
 | Proxy pass-through + metering + budgets + QoS | Yes | Yes |
-| **v2: guardrails (secret/PII/injection), audit log, model catalog, model allowlists, upstream risk + quarantine** | Yes | Yes |
+| **v2: guardrails (secret/PII/injection/toxicity), audit log, model catalog, model allowlists, upstream risk + quarantine** | Yes | Yes |
+| **v2.5: per-key rate limits (TPM/RPM), concurrency caps, per-key budgets, shadow mode, tier assignment** | Yes | Yes |
+| **v2.5: reserved minimum shares, upstream-spend budgets, tier management** | — | Yes |
 | **v3: AI inventory & usage intelligence** | — | Yes |
 | **v3: posture assessment + policy-coverage matrix** | — | Yes |
 | **v3: automated red teaming + purple-team loop** | — | Yes |
@@ -81,9 +83,15 @@ it is stated as such in the UI and docs.
 | `intent` | Baseline worker + inline anomaly scoring + exfiltration heuristics |
 | `alerts` | Alert channels + SIEM webhook forwarder |
 | `compliance` | Compliance evidence reports |
+| `qos_reservations` | Reserved minimum share per owner (v2.5 E1) |
+| `upstream_budgets` | Per-upstream platform spend budget (v2.5 E2) |
+| `tier_management` | Custom priority-tier definitions, reserved slots, tier-change audit (v2.5 E3 — tier assignment itself is OSS) |
 
 The `cmd/licensor` tool already issues arbitrary `features` lists — no change
-needed beyond documentation.
+needed beyond documentation. The last three flags gate the v2.5 QoS
+enterprise surface (Milestone E of `docs/plan-v2.5-industry-parity.md`) — they
+monetize the QoS core, not a Lasso pillar; the implementation lives in the
+v2.5 plan.
 
 ## Architecture
 
@@ -95,8 +103,9 @@ needed beyond documentation.
                          │  └── alert forwarder (event-driven) → webhooks/SIEM
                          └────────────────────────────────────────────┘
                                  ▲                    ▲
-proxy hot path: auth → allowlist → guardrails (v2) → intent scoring (stats,
-< 1ms, v3) → QoS → upstream → response guardrails → audit_events (+ anomaly
+proxy hot path: auth → allowlist → guardrails (v2) → behavioral specs +
+intent scoring (stats, < 1ms, v3) → rate limits (v2.5 B1/B2) → QoS queue
+(v1 fair-share) → upstream → response guardrails → audit_events (+ anomaly
 when v3 licensed)
 ```
 
@@ -123,10 +132,10 @@ when v3 licensed)
   (poll every 5s — simple, no LISTEN/NOTIFY needed at this scale), matches
   channel filters, POSTs with retry.
 
-## Data model (migration 000007)
+## Data model (migration 000008)
 
 ```sql
--- 000007_enterprise.sql
+-- 000008_enterprise.sql
 
 -- Admin roles (RBAC).
 ALTER TABLE admins ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin'
@@ -255,6 +264,10 @@ Proxy-path additions (license-gated, cheap):
 
 - Behavioral-spec checks run after the v2 allowlist check: `max_tokens_per_request` → 413, outside allowed hours → 403, both audited.
 - Intent scoring runs after request guardrails: anomaly → `warn` header + `anomaly_events` row; policy-configured `block` → 403.
+- v2.5 rate limits (B1/B2) and the v1 hard cap run after guardrails/intent
+  scoring and before the QoS queue (ordering per
+  `docs/plan-v2.5-industry-parity.md`, Decisions) — not v3-gated, listed here
+  for the complete hot-path picture.
 
 ## Pages
 
@@ -291,13 +304,15 @@ gating.
 ## Milestones
 
 1. **Admin roles (RBAC)** — `role` column, permission matrix, `requireRole`
-   middleware, admin-management API + page. Gate: `admin_roles`.
+   middleware, admin-management API + page; ships with the `EnterpriseGate`
+   wrapper every v3 page then inherits (`docs/plan-ui.md`). Gate: `admin_roles`.
 2. **AI inventory & usage intelligence** — asset inventory, per-model/per-owner
    usage aggregates, shadow-usage detection. Gate: `inventory`.
 3. **Posture assessment** — per-upstream automated checks, OWASP LLM Top 10
    coverage matrix over v2 guardrail policies, gap report, 0–100 score.
    Gate: `posture`.
-4. **Red teaming engine** — attack corpus (categorized by OWASP/MITRE ATLAS),
+4. **Red teaming engine** — attack corpus (categorized by OWASP/MITRE ATLAS;
+   corpus pipeline shared with the v2 injection-detector tests, v2.5 C2),
    run lifecycle, concurrency/timeout caps, success judging (v2 detectors +
    refusal heuristics), risk score + coverage report, purple-team policy
    creation. Gate: `redteam`.
@@ -312,7 +327,8 @@ gating.
    RMF, SOC 2-style), report generation from audit/policy/red-team/posture
    evidence, JSON/CSV/HTML export, report history. Gate: `compliance`.
 9. **Enterprise UI + license plumbing** — pages above, license-gated nav with
-   upsell, license-status page lists active feature flags, 60s license cache.
+   upsell (via the `EnterpriseGate` from milestone 1, per `docs/plan-ui.md`),
+   license-status page lists active feature flags, 60s license cache.
 10. **Docs + tests** — editions table in README + `docs/plan.md`, licensor
     feature-flag documentation, `.env.example`, `llms.txt`, integration tests
     with `cmd/mockupstream` for red-team judging and anomaly scoring.
