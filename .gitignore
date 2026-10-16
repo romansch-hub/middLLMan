@@ -1,6 +1,11 @@
 # Local environment overrides (never commit secrets).
 .env
 
+# Local test-license artifacts (never commit): vendor private key used by
+# cmd/licensor and the signed test license consumed via MLLM_LICENSE_FILE.
+licensor.key
+test-license.txt
+
 # Auto-generated encryption key file (secrets at rest).
 .mllm-encryption-key
 
