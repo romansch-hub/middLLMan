@@ -209,6 +209,19 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 3b4. Intent scoring (v3 M6): compare the live request against the
+	// owner's behavioral baseline (one indexed row read + arithmetic) and
+	// record any deviation as an anomaly event. The configured action
+	// decides whether the request is only warned (audit + response header)
+	// or blocked with 403. Runs before the rate limits so anomalous traffic
+	// never burns rate-limit or queue budget. Without the `intent` feature
+	// no scoring happens.
+	if s.cachedLicenseStatus().HasFeature("intent") {
+		if s.scoreAndRecordIntent(w, r.Context(), ownerType, ownerID, keyID, model, promptEstimate, audit, &gr) {
+			return
+		}
+	}
+
 	// 3c. Rate limits (v2.5 B1): TPM primary, RPM secondary — key first,
 	// team fallback. Runs before the hard cap and the QoS queue so abusive
 	// traffic never burns a fair-share slot. With rate-limit shadow mode
@@ -450,6 +463,15 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 			// Content-Length with the rewritten length.
 			dstHeader.Set("Content-Length", strconv.Itoa(len(body)))
 		}
+		// Exfiltration heuristics (v3 M6): completion-volume spike over the
+		// owner's baseline, or secret/PII detector hits in the response body.
+		// Recorded as anomaly events; the anomaly header is set before the
+		// status line goes out.
+		if s.cachedLicenseStatus().HasFeature("intent") {
+			if s.checkExfiltration(ctx, keyID, ownerType, ownerID, usage.CompletionTokens, body, gr.audit) {
+				dstHeader.Set("X-middLLMan-Anomaly", "exfiltration")
+			}
+		}
 		w.WriteHeader(resp.StatusCode)
 		s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, model, usage, gr.audit)
 		w.Write(body)
@@ -495,6 +517,12 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 		parser.flush()
 		usage := parser.result(promptEstimate)
 		s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, model, usage, gr.audit)
+		// Exfiltration volume check (v3 M6): no body to inspect while
+		// streaming, so only the completion-token spike applies. Audit-only;
+		// the status line is already out.
+		if s.cachedLicenseStatus().HasFeature("intent") {
+			s.checkExfiltration(ctx, keyID, ownerType, ownerID, usage.CompletionTokens, nil, gr.audit)
+		}
 		return
 	}
 
@@ -534,6 +562,10 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 	gr.audit.addVerdict(masker.verdict, masker.matched)
 	usage := parser.result(promptEstimate)
 	s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, model, usage, gr.audit)
+	// Exfiltration volume check (v3 M6), audit-only (see above).
+	if s.cachedLicenseStatus().HasFeature("intent") {
+		s.checkExfiltration(ctx, keyID, ownerType, ownerID, usage.CompletionTokens, nil, gr.audit)
+	}
 }
 
 // settleUsage stamps the audit row with the final token counts, records the

@@ -45,9 +45,10 @@ func (s *Server) baselineWorker(ctx context.Context) {
 // recomputeAllBaselines recomputes every owner's behavioral baseline from
 // the rolling 30-day window of usage_events (v3 M6). Admin-triggerable via
 // POST /api/admin/intent/baselines/recompute for tests and on-demand runs.
-func (s *Server) recomputeAllBaselines(ctx context.Context) {
+// Returns the number of baselines upserted.
+func (s *Server) recomputeAllBaselines(ctx context.Context) int {
 	if !s.cachedLicenseStatus().HasFeature("intent") {
-		return
+		return 0
 	}
 	rows, err := s.pool.Query(ctx,
 		`SELECT owner_type, owner_id,
@@ -62,7 +63,7 @@ func (s *Server) recomputeAllBaselines(ctx context.Context) {
 		 GROUP BY owner_type, owner_id`)
 	if err != nil {
 		log.Printf("intent: baseline recompute failed: %v", err)
-		return
+		return 0
 	}
 	type row struct {
 		ownerType string
@@ -86,6 +87,7 @@ func (s *Server) recomputeAllBaselines(ctx context.Context) {
 	}
 	rows.Close()
 
+	upserted := 0
 	for _, b := range baselines {
 		// active_hours is a 24-bucket histogram of request counts per hour.
 		var hist [24]int
@@ -116,8 +118,11 @@ func (s *Server) recomputeAllBaselines(ctx context.Context) {
 			b.rph, histArr, b.n)
 		if err != nil {
 			log.Printf("intent: baseline upsert failed for %s/%d: %v", b.ownerType, b.ownerID, err)
+		} else {
+			upserted++
 		}
 	}
+	return upserted
 }
 
 // alertForwarderWorker polls for new audit/anomaly events every 5s and
@@ -268,7 +273,7 @@ func (s *Server) dispatchAlert(ctx context.Context, source, eventType string, pa
 			"source":      "middllman",
 			"event":       eventType,
 			"channel":     c.name,
-			"occurred_at":  time.Now().UTC().Format(time.RFC3339),
+			"occurred_at": time.Now().UTC().Format(time.RFC3339),
 			"payload":     payload,
 			// Slack-compatible shape for chat channels.
 			"text": alertSlackText(source, eventType, payload),

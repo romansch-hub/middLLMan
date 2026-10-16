@@ -32,7 +32,33 @@ type Config struct {
 	// (MLLM_GUARDRAILS_MAX_BODY_BYTES, default 10 MiB). Bodies over the cap
 	// are proxied and metered but not inspected.
 	GuardrailsMaxBodyBytes int64
+	// IntentAnomalyThreshold is the z-score at which a request's prompt
+	// volume is flagged as a volume anomaly (MLLM_INTENT_ANOMALY_THRESHOLD,
+	// default 3.0). Categorical signals (model drift, active-hours
+	// deviation) always record.
+	IntentAnomalyThreshold float64
+	// IntentAnomalyAction is what the proxy does with a recorded anomaly:
+	// "warn" (audit + response header), "block" (403), or "log" (anomaly
+	// row only). MLLM_INTENT_ANOMALY_ACTION, default "warn".
+	IntentAnomalyAction string
+	// IntentMinSamples is the minimum baseline sample size before inline
+	// scoring applies (MLLM_INTENT_MIN_SAMPLES, default 10).
+	IntentMinSamples int
+	// IntentExfiltrationSigma is the multiple of the baseline completion
+	// stddev beyond which a response is flagged as an exfiltration
+	// anomaly (MLLM_INTENT_EXFILTRATION_SIGMA, default 5.0).
+	IntentExfiltrationSigma float64
 }
+
+// DefaultIntentAnomalyThreshold is the default volume z-score trigger.
+const DefaultIntentAnomalyThreshold = 3.0
+
+// DefaultIntentMinSamples is the default minimum baseline sample size
+// before inline scoring applies.
+const DefaultIntentMinSamples = 10
+
+// DefaultIntentExfiltrationSigma is the default exfiltration sigma multiple.
+const DefaultIntentExfiltrationSigma = 5.0
 
 // DefaultGuardrailsMaxBodyBytes is the default body inspection cap (10 MiB).
 const DefaultGuardrailsMaxBodyBytes int64 = 10 << 20
@@ -58,6 +84,12 @@ func Load() (Config, error) {
 		GuardrailsFailClosed: getEnv("MLLM_GUARDRAILS_FAIL_MODE", "") == "closed",
 		GuardrailsMaxBodyBytes: getEnvInt64("MLLM_GUARDRAILS_MAX_BODY_BYTES",
 			DefaultGuardrailsMaxBodyBytes),
+		IntentAnomalyThreshold: getEnvFloat64("MLLM_INTENT_ANOMALY_THRESHOLD",
+			DefaultIntentAnomalyThreshold),
+		IntentAnomalyAction: getEnv("MLLM_INTENT_ANOMALY_ACTION", "warn"),
+		IntentMinSamples:    getEnvInt("MLLM_INTENT_MIN_SAMPLES", DefaultIntentMinSamples),
+		IntentExfiltrationSigma: getEnvFloat64("MLLM_INTENT_EXFILTRATION_SIGMA",
+			DefaultIntentExfiltrationSigma),
 	}, nil
 }
 
@@ -90,6 +122,30 @@ func getEnvInt64(key string, fallback int64) int64 {
 		return fallback
 	}
 	return n
+}
+
+func getEnvInt(key string, fallback int) int {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
+}
+
+func getEnvFloat64(key string, fallback float64) float64 {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return fallback
+	}
+	return f
 }
 
 // loadDotEnv loads KEY=VALUE pairs from path. A missing file is not an error.

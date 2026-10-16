@@ -28,6 +28,19 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	if s.cfg.GuardrailsMaxBodyBytes <= 0 {
 		s.cfg.GuardrailsMaxBodyBytes = config.DefaultGuardrailsMaxBodyBytes
 	}
+	// Intent scoring defaults (v3 M6) for configs built directly in tests.
+	if s.cfg.IntentAnomalyThreshold <= 0 {
+		s.cfg.IntentAnomalyThreshold = config.DefaultIntentAnomalyThreshold
+	}
+	if s.cfg.IntentAnomalyAction == "" {
+		s.cfg.IntentAnomalyAction = "warn"
+	}
+	if s.cfg.IntentMinSamples <= 0 {
+		s.cfg.IntentMinSamples = config.DefaultIntentMinSamples
+	}
+	if s.cfg.IntentExfiltrationSigma <= 0 {
+		s.cfg.IntentExfiltrationSigma = config.DefaultIntentExfiltrationSigma
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", health)
 	mux.HandleFunc("POST /api/admin/login", s.adminLogin)
@@ -117,6 +130,11 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	mux.Handle("GET /api/admin/behavioral-specs", s.requireAdmin(s.requireFeature("nl_policies", http.HandlerFunc(s.listBehavioralSpecs))))
 	mux.Handle("POST /api/admin/behavioral-specs", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("nl_policies", http.HandlerFunc(s.upsertBehavioralSpec)))))
 	mux.Handle("PATCH /api/admin/behavioral-specs/{id}", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("nl_policies", http.HandlerFunc(s.updateBehavioralSpec)))))
+
+	// v3 M6: intent & anomaly detection — feature `intent`.
+	mux.Handle("GET /api/admin/intent/baselines", s.requireAdmin(s.requireFeature("intent", http.HandlerFunc(s.listIntentBaselines))))
+	mux.Handle("POST /api/admin/intent/baselines/recompute", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("intent", http.HandlerFunc(s.recomputeIntentBaselines)))))
+	mux.Handle("GET /api/admin/intent/anomalies", s.requireAdmin(s.requireFeature("intent", http.HandlerFunc(s.listIntentAnomalies))))
 
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
