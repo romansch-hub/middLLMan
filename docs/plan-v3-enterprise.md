@@ -307,35 +307,50 @@ gating.
 
 ## Milestones
 
+All milestones shipped 2026-10-16.
+
 1. **Admin roles (RBAC)** — `role` column, permission matrix, `requireRole`
    middleware, admin-management API + page; ships with the `EnterpriseGate`
    wrapper every v3 page then inherits (`docs/plan-ui.md`). Gate: `admin_roles`.
+   **Shipped 2026-10-16** (`internal/server/rbac.go`, `web/src/pages/Admins.tsx`).
 2. **AI inventory & usage intelligence** — asset inventory, per-model/per-owner
    usage aggregates, shadow-usage detection. Gate: `inventory`.
+   **Shipped 2026-10-16** (`internal/server/inventory.go`, `web/src/pages/Inventory.tsx`).
 3. **Posture assessment** — per-upstream automated checks, OWASP LLM Top 10
    coverage matrix over v2 guardrail policies, gap report, 0–100 score.
-   Gate: `posture`.
+   Gate: `posture`. **Shipped 2026-10-16** (`internal/server/posture.go`,
+   `web/src/pages/Posture.tsx`).
 4. **Red teaming engine** — attack corpus (categorized by OWASP/MITRE ATLAS;
    corpus pipeline shared with the v2 injection-detector tests, v2.5 C2),
    run lifecycle, concurrency/timeout caps, success judging (v2 detectors +
    refusal heuristics), risk score + coverage report, purple-team policy
-   creation. Gate: `redteam`.
+   creation. Gate: `redteam`. **Shipped 2026-10-16** (`internal/server/redteam.go`,
+   `web/src/pages/Redteam.tsx`).
 5. **NL policies + behavioral specs** — judge-model compilation endpoint,
    compiled-rule preview, behavioral-spec CRUD + proxy enforcement.
-   Gate: `nl_policies`.
+   Gate: `nl_policies`. **Shipped 2026-10-16** (`internal/server/nlpolicy.go`,
+   `web/src/pages/NLPolicies.tsx`).
 6. **Intent & anomaly detection** — baseline worker, inline statistical
    scoring, exfiltration heuristics, anomaly feed. Gate: `intent`.
+   **Shipped 2026-10-16** (`internal/server/intent.go`, `web/src/pages/Intent.tsx`).
 7. **Alerting + SIEM streaming** — channel CRUD, async forwarder with retry,
    Slack-compatible payload, test fire. Gate: `alerts`.
+   **Shipped 2026-10-16** (`internal/server/alerts.go`, `web/src/pages/Alerts.tsx`).
 8. **Compliance reporting** — framework templates (OWASP LLM Top 10, NIST AI
    RMF, SOC 2-style), report generation from audit/policy/red-team/posture
    evidence, JSON/CSV/HTML export, report history. Gate: `compliance`.
+   **Shipped 2026-10-16** (`internal/server/compliance.go`, `web/src/pages/Compliance.tsx`).
 9. **Enterprise UI + license plumbing** — pages above, license-gated nav with
    upsell (via the `EnterpriseGate` from milestone 1, per `docs/plan-ui.md`),
    license-status page lists active feature flags, 60s license cache.
+   **Shipped 2026-10-16** (`web/src/components/EnterpriseGate.tsx`,
+   `web/src/components/EnterpriseField.tsx`, `web/src/lib/license.ts`,
+   `web/src/lib/enterprise.ts`, `web/src/pages/License.tsx` + the inline-gated
+   v2.5 E fields on Budgets / Providers / Teams).
 10. **Docs + tests** — editions table in README + `docs/plan.md`, licensor
     feature-flag documentation, `.env.example`, `llms.txt`, integration tests
     with `cmd/mockupstream` for red-team judging and anomaly scoring.
+    **Shipped 2026-10-16**.
 
 ## Non-goals for v3
 

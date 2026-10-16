@@ -34,15 +34,25 @@ unlocks the enterprise features at runtime.
 
 | | OSS | Enterprise |
 |---|---|---|
-| Admin auth | Username + password | Username + password |
+| Admin auth | Username + password (single admin) | Username + password, multiple admins with roles (viewer / operator / admin) |
 | Upstream servers, teams, team-shared keys | Yes | Yes |
 | Personal (user-specific) keys | — | Yes |
 | End-user login | Password via invitation | Password via invitation or Entra ID SSO (OIDC) |
-| Proxy pass-through | Yes | Yes |
+| Proxy pass-through + token metering | Yes | Yes |
+| Guardrails, audit log, model catalog, upstream risk scoring | Yes | Yes |
+| QoS: budgets, RPM/TPM limits, concurrency caps, fair-share priority, shadow mode | Yes | Yes |
+| QoS: reserved shares, per-provider spend budgets, custom priority tiers | — | Yes |
+| Security: AI inventory, posture assessment, red teaming, NL policies, intent detection, alerting, compliance reports | — | Yes |
 
 Enterprise licenses are signed (Ed25519) and time-limited; provide them via the
-`MLLM_LICENSE` or `MLLM_LICENSE_FILE` environment variables. See
-[docs/plan.md](docs/plan.md#editions-and-licensing) for the full licensing design.
+`MLLM_LICENSE` or `MLLM_LICENSE_FILE` environment variables. Each license
+carries an individual feature-flag list (`sso`, `personal_keys`, `admin_roles`,
+`inventory`, `posture`, `redteam`, `nl_policies`, `intent`, `alerts`,
+`compliance`, `qos_reservations`, `upstream_budgets`, `tier_management`); the
+admin UI shows the active flags on the License page. See
+[docs/plan.md](docs/plan.md#editions-and-licensing) for the full licensing design
+and [docs/plan-v3-enterprise.md](docs/plan-v3-enterprise.md) for the enterprise
+feature plan.
 
 ## How it works
 

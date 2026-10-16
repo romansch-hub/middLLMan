@@ -73,19 +73,26 @@ signed license unlocks the enterprise features at runtime.
 
 | | OSS | Enterprise |
 |---|---|---|
-| Admin auth | Username + password | Username + password (admin SSO is a possible later addition) |
+| Admin auth | Username + password (single admin) | Username + password, multiple admins with roles (viewer / operator / admin) |
 | Upstream servers, teams, team-shared virtual keys | Yes | Yes |
 | Personal (user-specific) virtual keys | No | Yes |
 | End-user login | Password set via invitation | Password via invitation **or** Entra ID SSO (OIDC) |
-| Proxy (`/v1/*` pass-through) | Yes | Yes |
+| Proxy (`/v1/*` pass-through) + token metering | Yes | Yes |
+| Guardrails, audit log, model catalog, upstream risk scoring | Yes | Yes |
+| QoS: budgets, RPM/TPM limits, concurrency caps, fair-share priority, shadow mode | Yes | Yes |
+| QoS: reserved shares, per-provider spend budgets, custom priority tiers | No | Yes |
+| Security: AI inventory, posture, red teaming, NL policies, intent, alerts, compliance | No | Yes |
 
 ### License artifact
 
 - A license is a single string, delivered as a file (`MLLM_LICENSE_FILE`) or
   directly as an env var (`MLLM_LICENSE`). The admin UI shows license status.
 - Payload (canonical JSON): `customer`, `customer_email`, `edition`
-  (`"enterprise"`), `issued_at`, `expires_at`, `features` (e.g. `["sso",
-  "personal_keys"]`).
+  (`"enterprise"`), `issued_at`, `expires_at`, `features`.
+- Feature flags (individually gateable, so the vendor can sell subsets):
+  `sso`, `personal_keys`, `admin_roles`, `inventory`, `posture`, `redteam`,
+  `nl_policies`, `intent`, `alerts`, `compliance`, `qos_reservations`,
+  `upstream_budgets`, `tier_management`.
 - The payload is signed with Ed25519. The vendor's private key never ships;
   the binary embeds only the public key and verifies the signature on startup
   and on every gated request (verification is microseconds).
@@ -302,11 +309,22 @@ Proxy:
 - `ANY /v1/*` — auth via `Authorization: Bearer <virtual key>`; 401 on
   unknown/revoked key, 502 on upstream failure.
 
-Enterprise additions (gated by license):
+Enterprise additions (gated by license, 402 without the feature flag):
 
-- `GET /api/admin/license` — license status (edition, customer, expiry)
-- `GET /login/sso`, `GET /api/auth/sso/callback` — Entra ID OIDC login for end users
-- Personal-key creation/retrieval endpoints return `402` without a valid license
+- `GET /api/admin/license` — license status (edition, customer, expiry, feature flags, grace period)
+- `GET /login/sso`, `GET /api/auth/sso/callback` — Entra ID OIDC login for end users (`sso`)
+- Personal-key creation/retrieval endpoints return `402` without a valid license (`personal_keys`)
+- `GET/POST/PATCH/DELETE /api/admin/admins*` — admin account + role management (`admin_roles`; admin role only)
+- `GET /api/admin/inventory`, `GET /api/admin/inventory/shadow` — AI inventory + shadow usage (`inventory`)
+- `GET /api/admin/posture`, `/api/admin/posture/coverage`, `/api/admin/posture/gaps` — posture score, OWASP coverage, gaps (`posture`)
+- `GET/POST /api/admin/redteam/corpus|runs`, `GET /api/admin/redteam/runs/:id`, `/runs/:id/findings`, `POST /runs/:id/cancel`, `POST /findings/:id/policy` — red-team runs + purple-team policy creation (`redteam`)
+- `POST /api/admin/policies/compile` — NL policy compilation via a judge model; `GET/POST /api/admin/behavioral-specs`, `PATCH /api/admin/behavioral-specs/:id` (`nl_policies`)
+- `GET /api/admin/intent/baselines`, `POST /api/admin/intent/baselines/recompute`, `GET /api/admin/intent/anomalies` (`intent`)
+- `GET/POST /api/admin/alert-channels`, `PATCH/DELETE /api/admin/alert-channels/:id`, `POST /api/admin/alert-channels/:id/test` (`alerts`)
+- `GET/POST /api/admin/compliance/reports`, `GET /api/admin/compliance/reports/:id`, `GET /api/admin/compliance/reports/:id/export?format=csv|html` (`compliance`)
+- `GET/POST/DELETE /api/admin/upstream-budgets` — per-provider token-spend budgets (`upstream_budgets`)
+- `GET/POST /api/admin/priority-tiers`, `PATCH/DELETE /api/admin/priority-tiers/:id`, `GET /api/admin/priority-tiers/audit` — custom tier definitions + audit (`tier_management`)
+- `POST /api/admin/budgets` accepts `reserved_share` — reserved minimum share in the fair-share weight (`qos_reservations`)
 
 QoS and budgets (admin):
 
@@ -327,7 +345,12 @@ Client-facing QoS semantics:
 /            modern minimal landing: what it is, "Admin login", "Redeem invite"
 /login       admin login
 /invite/:t   redeem: set password → /me
-/app         admin dashboard: upstreams · teams · virtual keys · invitations · budgets · QoS
+/app         admin dashboard, nav grouped by concern:
+             · traffic: overview · providers · teams · keys · budgets · usage & QoS
+             · security: overview · policies · audit log · model catalog
+             · enterprise (license-gated, upsell when unlicensed): inventory ·
+               posture · red team · NL policies · intent · alerts · compliance
+             · settings: invitations · SSO · license · admins
 /me          end user: your virtual key(s) with copy button
 ```
 
@@ -356,9 +379,12 @@ Client-facing QoS semantics:
 8. Enterprise: personal (user-specific) virtual keys behind the license gate
 9. Enterprise: Entra ID SSO — OIDC login, JIT user provisioning, group-to-team mapping (migration 000003_oidc.sql)
 10. Polish + Dockerfile + README — LICENSE (Apache-2.0) and NOTICE are already in place
-11. Token metering: usage_events (migration 000004_usage_events.sql), streaming-aware token counting, attribution to key owner
-12. Budgets: budgets table, admin CRUD + UI, consumption views, optional hard cap with 429 + Retry-After (migration 000005_budgets_qos.sql)
-13. QoS dispatcher: per-upstream priority queues, max-concurrent, fair-share weights with aging, queue headers, QoS dashboard (upstream QoS settings columns in migration 000005_budgets_qos.sql)
+11. Token metering: usage_events (migration 000004_usage_events.sql), streaming-aware token counting, attribution to key owner — done
+12. Budgets: budgets table, admin CRUD + UI, consumption views, optional hard cap with 429 + Retry-After (migration 000005_budgets_qos.sql) — done
+13. QoS dispatcher: per-upstream priority queues, max-concurrent, fair-share weights with aging, queue headers, QoS dashboard (upstream QoS settings columns in migration 000005_budgets_qos.sql) — done
+14. v2 guardrails: policy/rule engine, detectors, audit log, model catalog, upstream risk scoring, Security UI section — done (`docs/plan-v2-guardrails.md`, all 9 milestones)
+15. v2.5 industry parity: RPM/TPM limits, concurrency caps, per-key budgets, shadow mode, per-owner queue visibility, enterprise QoS gates (reserved shares, upstream-spend budgets, tier management) — done (`docs/plan-v2.5-industry-parity.md`, milestones A–E)
+16. v3 enterprise: RBAC, AI inventory, posture, red teaming, NL policies, intent detection, alerting, compliance reports, enterprise UI + license plumbing — done (`docs/plan-v3-enterprise.md`, all 10 milestones; UI per `docs/plan-ui.md`)
 
 ## Non-goals for v1
 

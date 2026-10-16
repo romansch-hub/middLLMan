@@ -89,12 +89,13 @@ tier definitions are gated).
   per-key `LimitsEditor`; Teams gains the priority tier select — the admin
   assigns the team's tier at creation.
 - **Budgets** (existing, extended): key-scope rows (B3), shadow toggle (D1).
-- **Enterprise group** (v3, new): eight pages as specified in
+- **Enterprise group** (v3, shipped 2026-10-16): eight pages as specified in
   `docs/plan-v3-enterprise.md`, each wrapped in `EnterpriseGate` with its
   flag (`inventory`, `posture`, `redteam`, `nl_policies`, `intent`, `alerts`,
   `compliance`, `admin_roles`).
-- **Settings** (existing, extended): new License page (status, features,
-  expiry, grace period); Admins (RBAC) under v3.
+- **Settings** (existing, extended, shipped 2026-10-16): License page (status,
+  features, expiry, grace period, re-check); Admins (RBAC) under v3; SSO moved
+  here from `/app/sso` (old path redirects).
 
 ## Sequencing
 
@@ -111,6 +112,12 @@ UI lands with each milestone — no big-bang pass:
 7. **v2.5 C** — free (kinds catalog drives the rule form).
 8. **v3 milestone 1** — `EnterpriseGate` + Admins/RBAC page; every later v3
    page inherits the gating for free.
+9. **v3 milestones 2–9 (shipped 2026-10-16)** — nav regrouped by concern
+   (traffic / Security / Enterprise / Settings), the seven Enterprise pages +
+   License page + Admins page, `EnterpriseField` inline gating for the v2.5 E
+   surfaces (reserved share on Budgets, spend budgets on Providers, custom
+   tiers + audit on Teams), and SSO moved under Settings. The grace-period
+   banner renders inside `EnterpriseGate` on every gated page.
 
 ## Open questions
 
