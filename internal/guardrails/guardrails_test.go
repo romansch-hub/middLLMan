@@ -452,9 +452,14 @@ func TestInspectRequestLargeBodyPerformance(t *testing.T) {
 	elapsed := time.Since(start)
 	t.Logf("1 MiB inspection with %d default rules: %v (verdict %v)", len(rules), elapsed, verdict)
 	// The plan's perf budget is p99 < 20ms; the test uses a conservative
-	// bound so it never flakes on loaded CI machines.
-	if elapsed > 500*time.Millisecond {
-		t.Fatalf("inspection took %v, want < 500ms", elapsed)
+	// bound so it never flakes on loaded CI machines. Under -race the
+	// detector's instrumentation dominates, so the bound is loosened.
+	bound := 500 * time.Millisecond
+	if raceDetectorEnabled {
+		bound = 15 * time.Second
+	}
+	if elapsed > bound {
+		t.Fatalf("inspection took %v, want < %v", elapsed, bound)
 	}
 }
 

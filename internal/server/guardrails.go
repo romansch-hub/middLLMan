@@ -863,6 +863,47 @@ func (s *Server) testGuardrails(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// errGuardrailsFailClosed marks a guardrail engine compile failure that must
+// reject the request (MLLM_GUARDRAILS_FAIL_MODE=closed) instead of failing
+// open.
+var errGuardrailsFailClosed = errors.New("guardrail engine error (fail-closed)")
+
+// buildGuardrailEngine loads the stored policies, resolves the effective
+// rule set for the request's key/team/upstream scope, and compiles the
+// engine. Policies are loaded per request — no cache — so policy edits take
+// effect immediately (documented in docs/plan-v2-guardrails.md).
+//
+// A policy-load failure is a server fault (500). A rule-compile failure
+// fails open (log + empty engine) by default, or returns
+// errGuardrailsFailClosed when MLLM_GUARDRAILS_FAIL_MODE=closed.
+func (s *Server) buildGuardrailEngine(ctx context.Context, keyID, teamID, upstreamID int64) (*guardrails.Engine, error) {
+	policies, err := loadGuardrailPolicies(ctx, s.pool)
+	if err != nil {
+		return nil, err
+	}
+	rules := guardrails.ResolveRules(enginePolicies(policies),
+		guardrails.RequestScope{KeyID: keyID, TeamID: teamID, UpstreamID: upstreamID})
+	engine, err := guardrails.NewEngine(rules)
+	if err != nil {
+		if s.cfg.GuardrailsFailClosed {
+			return nil, errGuardrailsFailClosed
+		}
+		log.Printf("guardrails: engine error, failing open: %v", err)
+		return guardrails.NewEngine(nil)
+	}
+	return engine, nil
+}
+
+// containsString reports whether list contains s.
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
 // ── Audit log ────────────────────────────────────────────────────────
 
 // auditRecord accumulates one audit_events row for a proxied request. The

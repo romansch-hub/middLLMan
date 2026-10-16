@@ -291,8 +291,20 @@ func (e *Engine) HasRules(target string) bool {
 // for the target. The proxy uses this before writing response headers (an
 // SSE response that will be masked must not keep its Content-Length).
 func (e *Engine) HasMaskRules(target string) bool {
+	return e.hasRulesWithAction(target, "mask")
+}
+
+// HasBlockRules reports whether the engine has any enabled block-action rule
+// for the target. The proxy uses this with HasMaskRules to decide whether a
+// streaming response must drop its Content-Length (both actions change the
+// byte stream).
+func (e *Engine) HasBlockRules(target string) bool {
+	return e.hasRulesWithAction(target, "block")
+}
+
+func (e *Engine) hasRulesWithAction(target, action string) bool {
 	for _, cr := range e.rules {
-		if cr.rule.Action == "mask" && ruleTargets(cr.rule, target) {
+		if cr.rule.Action == action && ruleTargets(cr.rule, target) {
 			return true
 		}
 	}

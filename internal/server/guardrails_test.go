@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"encoding/csv"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/romansch-hub/middLLMan/internal/db"
@@ -816,5 +819,445 @@ func TestIntegrationAuditEndpoints(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("export: blocked row with aws_access_key not found")
+	}
+}
+
+// mockGuardrailUpstream records the request bodies it receives and serves
+// canned responses keyed off markers in the request body: "stream" → SSE
+// with an email in the first event, "blockme" → SSE with a blocked event in
+// the middle, "blockresp" → a non-streaming response containing a blocked
+// phrase, "respemail" → a non-streaming response containing an email,
+// otherwise a fixed clean completion.
+type mockGuardrailUpstream struct {
+	*httptest.Server
+	mu       sync.Mutex
+	received []string
+}
+
+func newMockGuardrailUpstream(t *testing.T) *mockGuardrailUpstream {
+	t.Helper()
+	m := &mockGuardrailUpstream{}
+	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		m.mu.Lock()
+		m.received = append(m.received, string(body))
+		m.mu.Unlock()
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"object":"list","data":[{"id":"test-model","object":"model"}]}`)
+			return
+		}
+		marker := string(body)
+		switch {
+		case strings.Contains(marker, `"stream"`):
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"contact bob@example.com\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\" and more\"}}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		case strings.Contains(marker, `"blockme"`):
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"top secret plans\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"never sent\"}}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		case strings.Contains(marker, `"blockresp"`):
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"x","choices":[{"index":0,"message":{"role":"assistant","content":"top secret plans"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+		case strings.Contains(marker, `"respemail"`):
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"x","choices":[{"index":0,"message":{"role":"assistant","content":"reply to bob@example.com"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"x","choices":[{"index":0,"message":{"role":"assistant","content":"just a reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
+		}
+	}))
+	t.Cleanup(m.Server.Close)
+	return m
+}
+
+func (m *mockGuardrailUpstream) receivedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.received)
+}
+
+func (m *mockGuardrailUpstream) lastReceived() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.received) == 0 {
+		return ""
+	}
+	return m.received[len(m.received)-1]
+}
+
+// proxyChat sends a chat completion through the proxy with the given key and
+// returns the response (body already read and closed).
+func proxyChat(t *testing.T, client *http.Client, baseURL, key, body string) (int, http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new proxy request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("proxy request: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode, resp.Header, respBody
+}
+
+// createGuardrailTestFixture creates an upstream (pointing at mock), a team,
+// and a key, returning their IDs and the plaintext key.
+func createGuardrailTestFixture(t *testing.T, client *http.Client, baseURL string, upstreamURL string) (upID, teamID, keyID int64, key string) {
+	t.Helper()
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name": "gr-upstream", "base_url": upstreamURL,
+	})
+	var up struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &up)
+	upID = up.ID
+
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "gr-team"})
+	var team struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team)
+	teamID = team.ID
+
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/keys", map[string]any{
+		"label": "gr-key", "team_id": teamID, "upstream_server_id": upID,
+	})
+	var k struct {
+		ID  int64  `json:"id"`
+		Key string `json:"key"`
+	}
+	decodeRespJSON(t, resp, &k)
+	return upID, teamID, k.ID, k.Key
+}
+
+// TestIntegrationProxyRequestGuardrails covers request-side block, mask
+// (the upstream receives the redacted body), and the audit rows.
+func TestIntegrationProxyRequestGuardrails(t *testing.T) {
+	mock := newMockGuardrailUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+	_, _, _, key := createGuardrailTestFixture(t, client, baseURL, mock.URL)
+
+	// Global policy: block a request keyword, mask emails everywhere.
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/guardrails/policies", map[string]any{
+		"name":       "proxy-req",
+		"scope_type": "global",
+		"rules": []map[string]any{
+			{"type": "keyword", "pattern": "forbidden-topic", "action": "block", "target": "request"},
+			{"type": "pii", "kind": "email", "action": "mask", "target": "both"},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create policy: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 1. Blocked request: 403, upstream never sees it.
+	before := mock.receivedCount()
+	status, _, body := proxyChat(t, client, baseURL, key,
+		`{"model":"test-model","messages":[{"role":"user","content":"talk about forbidden-topic"}]}`)
+	if status != http.StatusForbidden {
+		t.Fatalf("block: expected 403, got %d (%s)", status, body)
+	}
+	if !strings.Contains(string(body), "blocked by guardrail policy") || !strings.Contains(string(body), "keyword") {
+		t.Fatalf("block body: %s", body)
+	}
+	if mock.receivedCount() != before {
+		t.Fatal("blocked request reached the upstream")
+	}
+
+	// 2. Masked request: 200, the upstream receives the redacted body, the
+	// client gets the header and a masked response.
+	status, header, body := proxyChat(t, client, baseURL, key,
+		`{"model":"test-model","respemail":true,"messages":[{"role":"user","content":"email me at bob@example.com please"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("mask: expected 200, got %d (%s)", status, body)
+	}
+	got := mock.lastReceived()
+	if strings.Contains(got, "bob@example.com") || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("upstream received unmasked body: %s", got)
+	}
+	if h := header.Get("X-middLLMan-Guardrails"); h != "masked(email)" {
+		t.Fatalf("guardrail header: %q", h)
+	}
+	if strings.Contains(string(body), "bob@example.com") || !strings.Contains(string(body), "[REDACTED]") {
+		t.Fatalf("response not masked: %s", body)
+	}
+	if cl := header.Get("Content-Length"); cl == "" || cl != strconv.Itoa(len(body)) {
+		t.Fatalf("Content-Length %q does not match masked body length %d", cl, len(body))
+	}
+
+	// 3. Clean request: 200, no guardrail header.
+	status, header, _ = proxyChat(t, client, baseURL, key,
+		`{"model":"test-model","messages":[{"role":"user","content":"hello there"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("allow: expected 200, got %d", status)
+	}
+	if h := header.Get("X-middLLMan-Guardrails"); h != "" {
+		t.Fatalf("clean request should have no guardrail header, got %q", h)
+	}
+
+	// Audit rows: blocked, masked, allowed — one per proxied request.
+	resp = doJSON(t, client, baseURL, "GET", "/api/admin/audit", nil)
+	var auditList struct {
+		Events []auditEvent `json:"events"`
+		Total  int          `json:"total"`
+	}
+	decodeRespJSON(t, resp, &auditList)
+	if auditList.Total != 3 {
+		t.Fatalf("audit: expected 3 events, got %d", auditList.Total)
+	}
+	byVerdict := map[string]*auditEvent{}
+	for i := range auditList.Events {
+		e := &auditList.Events[i]
+		if _, dup := byVerdict[e.Verdict]; dup {
+			t.Fatalf("duplicate verdict in audit: %s", e.Verdict)
+		}
+		byVerdict[e.Verdict] = e
+	}
+	blocked := byVerdict["blocked"]
+	if blocked == nil || len(blocked.MatchedRules) != 1 || blocked.MatchedRules[0] != "keyword" {
+		t.Fatalf("blocked audit row: %+v", blocked)
+	}
+	if blocked.PromptTokens != nil || blocked.CompletionTokens != nil {
+		t.Fatalf("request-blocked row should have no token counts: %+v", blocked)
+	}
+	masked := byVerdict["masked"]
+	if masked == nil || len(masked.MatchedRules) != 1 || masked.MatchedRules[0] != "email" {
+		t.Fatalf("masked audit row: %+v", masked)
+	}
+	if masked.PromptTokens == nil || masked.CompletionTokens == nil || *masked.PromptTokens != 10 || *masked.CompletionTokens != 5 {
+		t.Fatalf("masked audit row token counts: %+v", masked)
+	}
+	allowed := byVerdict["allowed"]
+	if allowed == nil || len(allowed.MatchedRules) != 0 {
+		t.Fatalf("allowed audit row: %+v", allowed)
+	}
+	if allowed.Path != "/v1/chat/completions" || allowed.Method != "POST" || allowed.OwnerName != "gr-team" || allowed.UpstreamName != "gr-upstream" {
+		t.Fatalf("allowed audit row fields: %+v", allowed)
+	}
+}
+
+// TestIntegrationProxyAllowlistAndQuarantine covers the model allowlist
+// (key wins over team) and the quarantine 503.
+func TestIntegrationProxyAllowlistAndQuarantine(t *testing.T) {
+	mock := newMockGuardrailUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+
+	// Team with an allowlist.
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name": "aq-upstream", "base_url": mock.URL,
+	})
+	var up struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &up)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{
+		"name": "aq-team", "model_allowlist": []string{"allowed-model"},
+	})
+	var team struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/keys", map[string]any{
+		"label": "aq-key", "team_id": team.ID, "upstream_server_id": up.ID,
+	})
+	var k struct {
+		ID  int64  `json:"id"`
+		Key string `json:"key"`
+	}
+	decodeRespJSON(t, resp, &k)
+	key := k.Key
+
+	// Quarantine → 503, upstream untouched.
+	before := mock.receivedCount()
+	resp = doJSON(t, client, baseURL, "PATCH", "/api/admin/upstreams/"+strconv.FormatInt(up.ID, 10), map[string]any{
+		"quarantined": true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("quarantine patch: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	status, _, body := proxyChat(t, client, baseURL, key,
+		`{"model":"allowed-model","messages":[{"role":"user","content":"hi"}]}`)
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "quarantined") {
+		t.Fatalf("quarantine: expected 503, got %d (%s)", status, body)
+	}
+	if mock.receivedCount() != before {
+		t.Fatal("quarantined upstream received a request")
+	}
+	resp = doJSON(t, client, baseURL, "PATCH", "/api/admin/upstreams/"+strconv.FormatInt(up.ID, 10), map[string]any{
+		"quarantined": false,
+	})
+	resp.Body.Close()
+
+	// Team allowlist: allowed model passes, other model → 403.
+	status, _, _ = proxyChat(t, client, baseURL, key,
+		`{"model":"allowed-model","messages":[{"role":"user","content":"hi"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("allowed model: expected 200, got %d", status)
+	}
+	before = mock.receivedCount()
+	status, _, body = proxyChat(t, client, baseURL, key,
+		`{"model":"other-model","messages":[{"role":"user","content":"hi"}]}`)
+	if status != http.StatusForbidden || !strings.Contains(string(body), "model not allowed") {
+		t.Fatalf("disallowed model: expected 403, got %d (%s)", status, body)
+	}
+	if mock.receivedCount() != before {
+		t.Fatal("allowlist-rejected request reached the upstream")
+	}
+
+	// Key allowlist wins over the team's.
+	resp = doJSON(t, client, baseURL, "PATCH", "/api/admin/keys/"+strconv.FormatInt(k.ID, 10), map[string]any{
+		"model_allowlist": []string{"key-model"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("key allowlist patch: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	status, _, _ = proxyChat(t, client, baseURL, key,
+		`{"model":"allowed-model","messages":[{"role":"user","content":"hi"}]}`)
+	if status != http.StatusForbidden {
+		t.Fatalf("key list should win over team list: expected 403, got %d", status)
+	}
+	status, _, _ = proxyChat(t, client, baseURL, key,
+		`{"model":"key-model","messages":[{"role":"user","content":"hi"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("key-listed model: expected 200, got %d", status)
+	}
+
+	// Audit: quarantine + allowlist blocks are recorded.
+	resp = doJSON(t, client, baseURL, "GET", "/api/admin/audit?verdict=blocked", nil)
+	var blockedList struct {
+		Events []auditEvent `json:"events"`
+		Total  int          `json:"total"`
+	}
+	decodeRespJSON(t, resp, &blockedList)
+	if blockedList.Total != 3 {
+		t.Fatalf("blocked audit: expected 3 (quarantine + 2 allowlist), got %d", blockedList.Total)
+	}
+	kinds := map[string]int{}
+	for _, e := range blockedList.Events {
+		for _, m := range e.MatchedRules {
+			kinds[m]++
+		}
+	}
+	if kinds["quarantine"] != 1 || kinds["model_allowlist"] != 2 {
+		t.Fatalf("blocked audit kinds: %v", kinds)
+	}
+}
+
+// TestIntegrationProxyResponseGuardrails covers response-side masking
+// (buffered and SSE) and response blocking (buffered and SSE).
+func TestIntegrationProxyResponseGuardrails(t *testing.T) {
+	mock := newMockGuardrailUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+	_, _, _, key := createGuardrailTestFixture(t, client, baseURL, mock.URL)
+
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/guardrails/policies", map[string]any{
+		"name":       "proxy-resp",
+		"scope_type": "global",
+		"rules": []map[string]any{
+			{"type": "pii", "kind": "email", "action": "mask", "target": "response"},
+			{"type": "keyword", "pattern": "top secret", "action": "block", "target": "response"},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create policy: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// 1. Buffered response masking: the client receives the redacted body,
+	// a matching Content-Length, and the guardrail header.
+	status, header, body := proxyChat(t, client, baseURL, key,
+		`{"model":"test-model","respemail":true,"messages":[{"role":"user","content":"hello"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("resp mask: expected 200, got %d (%s)", status, body)
+	}
+	if strings.Contains(string(body), "bob@example.com") || !strings.Contains(string(body), "[REDACTED]") {
+		t.Fatalf("response body not masked: %s", body)
+	}
+	if h := header.Get("X-middLLMan-Guardrails"); h != "masked(email)" {
+		t.Fatalf("guardrail header: %q", h)
+	}
+	if cl := header.Get("Content-Length"); cl != strconv.Itoa(len(body)) {
+		t.Fatalf("Content-Length %q != masked length %d", cl, len(body))
+	}
+
+	// 2. SSE response masking: events are masked, [DONE] passes through.
+	status, header, body = proxyChat(t, client, baseURL, key,
+		`{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("sse mask: expected 200, got %d (%s)", status, body)
+	}
+	sse := string(body)
+	if strings.Contains(sse, "bob@example.com") || !strings.Contains(sse, "[REDACTED]") {
+		t.Fatalf("SSE not masked: %q", sse)
+	}
+	if !strings.Contains(sse, " and more") || !strings.Contains(sse, "data: [DONE]") {
+		t.Fatalf("SSE events/[DONE] lost: %q", sse)
+	}
+	if h := header.Get("X-middLLMan-Guardrails"); h != "masked(email)" {
+		t.Fatalf("SSE guardrail header: %q", h)
+	}
+
+	// 3. Buffered response block: 502, nothing of the body reaches the client.
+	status, _, body = proxyChat(t, client, baseURL, key,
+		`{"model":"test-model","blockresp":true,"messages":[{"role":"user","content":"hello"}]}`)
+	if status != http.StatusBadGateway {
+		t.Fatalf("resp block: expected 502, got %d (%s)", status, body)
+	}
+	if !strings.Contains(string(body), "blocked by guardrail policy (response)") || strings.Contains(string(body), "top secret") {
+		t.Fatalf("resp block body: %s", body)
+	}
+
+	// 4. SSE response block: the blocked event is dropped and the stream
+	// terminates — events after it never reach the client.
+	status, _, body = proxyChat(t, client, baseURL, key,
+		`{"model":"test-model","blockme":true,"messages":[{"role":"user","content":"hello"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("sse block: expected 200, got %d (%s)", status, body)
+	}
+	sse = string(body)
+	if !strings.Contains(sse, "first") {
+		t.Fatalf("SSE event before the block lost: %q", sse)
+	}
+	if strings.Contains(sse, "top secret") || strings.Contains(sse, "never sent") || strings.Contains(sse, "[DONE]") {
+		t.Fatalf("SSE block did not terminate the stream: %q", sse)
+	}
+
+	// Audit: two masked (buffered + SSE) and two blocked (buffered + SSE).
+	resp = doJSON(t, client, baseURL, "GET", "/api/admin/audit/summary", nil)
+	var summary struct {
+		Total     int            `json:"total"`
+		ByVerdict map[string]int `json:"by_verdict"`
+	}
+	decodeRespJSON(t, resp, &summary)
+	if summary.Total != 4 || summary.ByVerdict["masked"] != 2 || summary.ByVerdict["blocked"] != 2 {
+		t.Fatalf("audit summary: %+v", summary)
+	}
+	resp = doJSON(t, client, baseURL, "GET", "/api/admin/audit?verdict=blocked", nil)
+	var blockedList struct {
+		Events []auditEvent `json:"events"`
+	}
+	decodeRespJSON(t, resp, &blockedList)
+	for _, e := range blockedList.Events {
+		if len(e.MatchedRules) != 1 || e.MatchedRules[0] != "keyword" {
+			t.Fatalf("blocked audit row: %+v", e)
+		}
+		// The upstream generated the tokens even when the response is
+		// blocked — they are metered.
+		if e.PromptTokens == nil {
+			t.Fatalf("response-blocked row should carry prompt tokens: %+v", e)
+		}
 	}
 }

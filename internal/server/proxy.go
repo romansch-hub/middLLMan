@@ -1,6 +1,9 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/romansch-hub/middLLMan/internal/crypto"
+	"github.com/romansch-hub/middLLMan/internal/guardrails"
 )
 
 // proxyClient is the HTTP client used for upstream requests. No timeout —
@@ -65,6 +69,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		teamMaxParallel *int64
 		keyShadow       bool
 		teamShadow      bool
+		quarantined     bool
+		keyAllowlist    []string
+		teamAllowlist   []string
 	)
 	err := s.pool.QueryRow(r.Context(),
 		`SELECT u.base_url, u.api_key_encrypted, k.id,
@@ -72,7 +79,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		        COALESCE(k.team_id, k.user_id), k.upstream_server_id,
 		        k.rpm_limit, k.tpm_limit, t.rpm_limit, t.tpm_limit,
 		        k.max_parallel_requests, t.max_parallel_requests,
-		        k.rate_limit_shadow, COALESCE(t.rate_limit_shadow, false)
+		        k.rate_limit_shadow, COALESCE(t.rate_limit_shadow, false),
+		        u.quarantined, k.model_allowlist, t.model_allowlist
 		 FROM virtual_keys k
 		 JOIN upstream_servers u ON u.id = k.upstream_server_id
 		 LEFT JOIN teams t ON t.id = k.team_id
@@ -80,13 +88,32 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		hashKey(key),
 	).Scan(&baseURL, &apiKeyEncrypted, &keyID, &ownerType, &ownerID, &upstreamID,
 		&keyRPM, &keyTPM, &teamRPM, &teamTPM,
-		&keyMaxParallel, &teamMaxParallel, &keyShadow, &teamShadow)
+		&keyMaxParallel, &teamMaxParallel, &keyShadow, &teamShadow,
+		&quarantined, &keyAllowlist, &teamAllowlist)
 	if err == pgx.ErrNoRows {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or revoked key"})
 		return
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+
+	// 2b. Audit + security stage (v2): every authenticated request gets one
+	// audit_events row, written on return — including rejections below. The
+	// write uses a detached context so it survives client disconnects.
+	audit := newAuditRecord(keyID, upstreamID, ownerType, ownerID, r.Method, r.URL.Path)
+	defer func() { audit.write(context.WithoutCancel(r.Context()), s.pool) }()
+
+	teamID := int64(0)
+	if ownerType == "team" {
+		teamID = ownerID
+	}
+
+	// A quarantined upstream rejects all traffic with 503.
+	if quarantined {
+		audit.addVerdict(guardrails.VerdictBlock, []string{"quarantine"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "upstream quarantined by administrator"})
 		return
 	}
 
@@ -115,14 +142,57 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	promptEstimate := estimatePromptTokens(reqBody)
 
+	// 3b2. Model allowlist (v2): the key's list wins over its team's; NULL
+	// (no list anywhere) allows every model.
+	if model := extractModelName(reqBody); model != "" {
+		allowlist := keyAllowlist
+		if len(allowlist) == 0 {
+			allowlist = teamAllowlist
+		}
+		if len(allowlist) > 0 && !containsString(allowlist, model) {
+			audit.addVerdict(guardrails.VerdictBlock, []string{"model_allowlist"})
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "model not allowed for this key"})
+			return
+		}
+	}
+
+	// 3b3. Request guardrails (v2): inspect the body against the policies
+	// resolved for this key/team/upstream. Block rejects before the request
+	// burns any rate-limit or queue budget; mask rewrites the body (and the
+	// token estimate) before admission and forwarding.
+	gr := proxyGuardrails{audit: audit}
+	if len(reqBody) > 0 && int64(len(reqBody)) <= s.cfg.GuardrailsMaxBodyBytes {
+		engine, err := s.buildGuardrailEngine(r.Context(), keyID, teamID, upstreamID)
+		if err != nil {
+			if errors.Is(err, errGuardrailsFailClosed) {
+				audit.addVerdict(guardrails.VerdictBlock, []string{"engine_error"})
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "guardrail engine error"})
+			} else {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			}
+			return
+		}
+		gr.engine = engine
+		verdict, findings, masked := engine.InspectRequest(reqBody)
+		kinds := guardrails.KindsOf(findings)
+		audit.addVerdict(verdict, kinds)
+		switch verdict {
+		case guardrails.VerdictBlock:
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "blocked by guardrail policy", "rules": kinds})
+			return
+		case guardrails.VerdictMask:
+			reqBody = masked
+			promptEstimate = estimatePromptTokens(reqBody)
+			gr.header = guardrailHeaderValue(verdict, kinds)
+		case guardrails.VerdictWarn:
+			gr.header = guardrailHeaderValue(verdict, kinds)
+		}
+	}
+
 	// 3c. Rate limits (v2.5 B1): TPM primary, RPM secondary — key first,
 	// team fallback. Runs before the hard cap and the QoS queue so abusive
 	// traffic never burns a fair-share slot. With rate-limit shadow mode
 	// (v2.5 D1) a would-be rejection is logged and the request is allowed.
-	teamID := int64(0)
-	if ownerType == "team" {
-		teamID = ownerID
-	}
 	rateShadow := keyShadow || teamShadow
 	rpmScope, rpmLimit, tpmScope, tpmLimit := resolveRateLimits(keyID, teamID, keyRPM, keyTPM, teamRPM, teamTPM)
 	// chargeScope is the TPM bucket the post-response exact-charge correction
@@ -181,7 +251,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 
 	if dispatcher.bypass {
 		// Queue bypass: forward directly (rate limits still applied above).
-		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope)
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope, gr)
 		return
 	}
 
@@ -198,7 +268,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	proxyForward := func(q *queuedRequest) {
 		w.Header().Set("X-middLLMan-Queue-Position", fmt.Sprintf("%d", dispatcher.position(q)))
 		w.Header().Set("X-middLLMan-Weight", fmt.Sprintf("%.4f", weight))
-		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope)
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope, gr)
 	}
 
 	queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, concScope, proxyForward)
@@ -232,6 +302,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			// Evict the request so it is never dispatched to a dead
 			// connection (ghost request), then reject.
 			dispatcher.cancel(queued)
+			// If dispatch raced the cancel, the delivery owns the response;
+			// waiting for done also keeps the deferred audit write race-free.
+			<-queued.done
 			// 503 + Retry-After: the queue stayed saturated for the whole max
 			// wait; the client should retry shortly. Kept distinct from a 429
 			// "over a limit" rejection.
@@ -241,14 +314,28 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		// Client gone — evict the queued request (ghost request guard).
 		dispatcher.cancel(queued)
+		// If the request was already dispatched, wait for its delivery to
+		// finish: the deferred audit write must not race it.
+		<-queued.done
 	}
 }
 
-// forwardToUpstream executes the actual upstream request with metering.
-// This is called either directly (queue bypass) or by the QoS dispatcher.
-// reqBody is the pre-read request body; tpmScope is the rate-limit bucket
-// the admission reserved prompt tokens in ("" when no TPM limit applies).
-func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseURL, apiKey string, keyID int64, ownerType string, ownerID, upstreamID int64, reqBody []byte, tpmScope string) {
+// proxyGuardrails carries the v2 guardrail state through the proxy pipeline:
+// the compiled engine for this request (nil when inspection was skipped),
+// the audit row for the request, and the X-middLLMan-Guardrails header value
+// computed from the request inspection.
+type proxyGuardrails struct {
+	engine *guardrails.Engine
+	audit  *auditRecord
+	header string
+}
+
+// forwardToUpstream executes the actual upstream request with metering and
+// the v2 response guardrails. This is called either directly (queue bypass)
+// or by the QoS dispatcher. reqBody is the pre-read (and possibly masked)
+// request body; tpmScope is the rate-limit bucket the admission reserved
+// prompt tokens in ("" when no TPM limit applies).
+func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseURL, apiKey string, keyID int64, ownerType string, ownerID, upstreamID int64, reqBody []byte, tpmScope string, gr proxyGuardrails) {
 	// 4. Prompt-token estimate (from the pre-read body).
 	promptEstimate := estimatePromptTokens(reqBody)
 
@@ -278,7 +365,8 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 	}
 	defer resp.Body.Close()
 
-	// 8. Copy response headers (minus hop-by-hop) and status.
+	// 8. Copy response headers (minus hop-by-hop). The guardrail header and
+	// any Content-Length fixup are applied below, before WriteHeader.
 	dstHeader := w.Header()
 	for k, vv := range resp.Header {
 		if isHopHeader(k) {
@@ -290,22 +378,15 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 	}
 	// Disable response buffering for SSE / streaming.
 	dstHeader.Set("X-Accel-Buffering", "no")
-	w.WriteHeader(resp.StatusCode)
 
-	// 9. Stream the response body with metering.
+	// 9. Response guardrails (v2): active when the resolved rule set has any
+	// response-targeting rule.
 	ctx := r.Context()
 	contentType := resp.Header.Get("Content-Type")
+	responseGuarded := gr.engine != nil && gr.engine.HasRules("response")
 
-	if isStreamingResponse(contentType) {
-		// SSE: parse usage from stream, estimate if not present.
-		parser := &sseUsageParser{}
-		flushCopyMetered(w, resp.Body, parser)
-		parser.flush()
-		usage := parser.result(promptEstimate)
-		recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, usage)
-		s.ratelimits.adjustTokens(tpmScope, usage.Total()-promptEstimate, time.Now())
-	} else {
-		// Non-streaming: buffer, parse usage, record, forward.
+	if !isStreamingResponse(contentType) {
+		// Non-streaming: buffer, inspect, then forward.
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return
@@ -321,10 +402,152 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 			// Estimate completion from response size as fallback.
 			usage.CompletionTokens = int64(len(body)/4 + 1)
 		}
-		recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, usage)
-		s.ratelimits.adjustTokens(tpmScope, usage.Total()-promptEstimate, time.Now())
+		masked := false
+		if responseGuarded && int64(len(body)) <= s.cfg.GuardrailsMaxBodyBytes {
+			verdict, findings, maskedBody := gr.engine.InspectResponse(body)
+			kinds := guardrails.KindsOf(findings)
+			gr.audit.addVerdict(verdict, kinds)
+			if verdict == guardrails.VerdictBlock {
+				// The upstream generated the tokens, so they are metered; the
+				// client never sees the body.
+				s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, usage, gr.audit)
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "blocked by guardrail policy (response)", "rules": kinds})
+				return
+			}
+			if verdict == guardrails.VerdictMask {
+				body = maskedBody
+				masked = true
+			}
+			if verdict >= guardrails.VerdictWarn && gr.header == "" {
+				gr.header = guardrailHeaderValue(verdict, kinds)
+			}
+		}
+		if gr.header != "" {
+			dstHeader.Set("X-middLLMan-Guardrails", gr.header)
+		}
+		if masked {
+			// Masking changes the byte length: replace the upstream's
+			// Content-Length with the rewritten length.
+			dstHeader.Set("Content-Length", strconv.Itoa(len(body)))
+		}
+		w.WriteHeader(resp.StatusCode)
+		s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, usage, gr.audit)
 		w.Write(body)
+		return
 	}
+
+	// Streaming (SSE): mask events as they flow. Masking or blocking changes
+	// the byte stream, so the upstream's Content-Length must go.
+	var masker *sseMasker
+	if responseGuarded {
+		masker = newSSEMasker(gr.engine, int(s.cfg.GuardrailsMaxBodyBytes))
+		if gr.engine.HasMaskRules("response") || gr.engine.HasBlockRules("response") {
+			dstHeader.Del("Content-Length")
+		}
+	}
+
+	// Pre-read the first chunk when response guardrails are active: a masked
+	// or warned first event is then reflected in X-middLLMan-Guardrails
+	// before the status line is written. Later events rely on the audit row.
+	var firstMasked []byte
+	if masker != nil {
+		first := make([]byte, 32*1024)
+		n, err := readFirstChunk(resp.Body, first)
+		if n > 0 {
+			firstMasked = masker.feed(first[:n])
+		}
+		if err != nil && err != io.EOF {
+			return
+		}
+		if gr.header == "" && masker.verdict >= guardrails.VerdictWarn {
+			gr.header = guardrailHeaderValue(masker.verdict, masker.matched)
+		}
+	}
+	if gr.header != "" {
+		dstHeader.Set("X-middLLMan-Guardrails", gr.header)
+	}
+	w.WriteHeader(resp.StatusCode)
+
+	if masker == nil {
+		// SSE: parse usage from stream, estimate if not present.
+		parser := &sseUsageParser{}
+		flushCopyMetered(w, resp.Body, parser)
+		parser.flush()
+		usage := parser.result(promptEstimate)
+		s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, usage, gr.audit)
+		return
+	}
+
+	// Guarded streaming: feed every chunk through the masker, meter the
+	// masked bytes, and stop early when the masker terminates the stream
+	// (response block: the event is dropped, the stream ends).
+	parser := &sseUsageParser{}
+	flusher, canFlush := w.(http.Flusher)
+	writeMasked := func(b []byte) {
+		if len(b) == 0 {
+			return
+		}
+		parser.feed(b)
+		w.Write(b)
+		if canFlush {
+			flusher.Flush()
+		}
+	}
+	writeMasked(firstMasked)
+	buf := make([]byte, 32*1024)
+	for !masker.terminated {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			writeMasked(masker.feed(buf[:n]))
+		}
+		if err != nil {
+			break
+		}
+	}
+	if !masker.terminated {
+		// Trailing event without a terminating blank line.
+		writeMasked(masker.flush())
+	}
+	parser.flush()
+	// Fold the stream-wide outcome into the audit row (masked/warned events
+	// count even though the stream was not terminated).
+	gr.audit.addVerdict(masker.verdict, masker.matched)
+	usage := parser.result(promptEstimate)
+	s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, usage, gr.audit)
+}
+
+// settleUsage stamps the audit row with the final token counts, records the
+// usage row, and corrects the TPM rate-limit window with the exact charge.
+func (s *Server) settleUsage(ctx context.Context, keyID int64, ownerType string, ownerID, upstreamID int64, tpmScope string, promptEstimate int64, usage Usage, audit *auditRecord) {
+	if audit != nil {
+		pt, ct := usage.PromptTokens, usage.CompletionTokens
+		audit.promptTokens, audit.completionTokens = &pt, &ct
+	}
+	recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, usage)
+	s.ratelimits.adjustTokens(tpmScope, usage.Total()-promptEstimate, time.Now())
+}
+
+// readFirstChunk reads the first available bytes of a response body (a
+// single Read may return less than requested, or (0, nil)).
+func readFirstChunk(r io.Reader, buf []byte) (int, error) {
+	for {
+		n, err := r.Read(buf)
+		if n > 0 || err != nil {
+			return n, err
+		}
+	}
+}
+
+// extractModelName returns the "model" field of a request body ("" when the
+// body is not a JSON object or has no model).
+func extractModelName(reqBody []byte) string {
+	var req struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(reqBody, &req); err != nil {
+		return ""
+	}
+	return req.Model
 }
 
 // writeLimitRejection writes a 429 with the standard rate-limit header set
