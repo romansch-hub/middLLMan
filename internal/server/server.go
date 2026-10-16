@@ -143,6 +143,13 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	mux.Handle("DELETE /api/admin/alert-channels/{id}", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("alerts", http.HandlerFunc(s.deleteAlertChannel)))))
 	mux.Handle("POST /api/admin/alert-channels/{id}/test", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("alerts", http.HandlerFunc(s.testAlertChannel)))))
 
+	// v3 M8: compliance reporting — feature `compliance`; generation is an
+	// admin-role action, reads are any admin role.
+	mux.Handle("POST /api/admin/compliance/reports", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("compliance", http.HandlerFunc(s.createComplianceReport)))))
+	mux.Handle("GET /api/admin/compliance/reports", s.requireAdmin(s.requireFeature("compliance", http.HandlerFunc(s.listComplianceReports))))
+	mux.Handle("GET /api/admin/compliance/reports/{id}", s.requireAdmin(s.requireFeature("compliance", http.HandlerFunc(s.getComplianceReport))))
+	mux.Handle("GET /api/admin/compliance/reports/{id}/export", s.requireAdmin(s.requireFeature("compliance", http.HandlerFunc(s.exportComplianceReport))))
+
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
 	mux.HandleFunc("POST /api/invitations/{token}/redeem", s.redeemInvitation)

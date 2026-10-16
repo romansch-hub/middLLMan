@@ -14,9 +14,10 @@ import (
 // v3 M1: admin roles (RBAC) — docs/plan-v3-enterprise.md milestone 1.
 //
 // Roles are ordered: viewer < operator < admin. viewer is read-only;
-// operator adds keys/teams/invitations/budgets/guardrails management;
-// admin is everything (upstreams, SSO, red-team runs, admin management,
-// compliance, alert channels, platform QoS config).
+// operator adds keys/teams/invitations/budgets/guardrails management,
+// NL policies/behavioral specs, and alert channels; admin is everything
+// else (upstreams, SSO, red-team runs, admin management, compliance report
+// generation, platform QoS config).
 
 const (
 	roleViewer   = "viewer"

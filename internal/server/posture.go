@@ -333,32 +333,60 @@ type postureRuleRow struct {
 	action     string
 }
 
-// postureCoverage serves GET /api/admin/posture/coverage.
-func (s *Server) postureCoverage(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	// All enabled rules of enabled policies (small table; matched in Go).
+// loadEnabledGuardrailRules returns all enabled rules of enabled policies
+// (small table; matched in Go by the posture coverage matrix and the
+// compliance report generator).
+func (s *Server) loadEnabledGuardrailRules(ctx context.Context) ([]postureRuleRow, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT r.policy_id, p.name, p.scope_type, r.type, r.target, r.action
 		 FROM guardrail_rules r
 		 JOIN guardrail_policies p ON p.id = r.policy_id
 		 WHERE r.enabled AND p.enabled`)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
-		return
+		return nil, err
 	}
+	defer rows.Close()
 	rules := []postureRuleRow{}
 	for rows.Next() {
 		var ru postureRuleRow
 		if err := rows.Scan(&ru.policyID, &ru.policyName, &ru.scopeType, &ru.ruleType, &ru.target, &ru.action); err != nil {
-			rows.Close()
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
-			return
+			return nil, err
 		}
 		rules = append(rules, ru)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	return rules, rows.Err()
+}
+
+// matchCategoryRules counts the rules covering an OWASP category and reports
+// whether at least one of them enforces (block/mask). Shared by the posture
+// coverage matrix and the compliance report generator.
+func matchCategoryRules(rules []postureRuleRow, cat owaspCategory) (count int, enforced bool, perPolicy map[int64]postureCoveragePolicy) {
+	perPolicy = map[int64]postureCoveragePolicy{}
+	for _, ru := range rules {
+		if cat.types == nil || !cat.types[ru.ruleType] || !cat.targets[ru.target] {
+			continue
+		}
+		count++
+		pc, ok := perPolicy[ru.policyID]
+		if !ok {
+			pc = postureCoveragePolicy{PolicyID: ru.policyID, PolicyName: ru.policyName, ScopeType: ru.scopeType}
+		}
+		pc.Rules++
+		perPolicy[ru.policyID] = pc
+		if ru.action == "block" || ru.action == "mask" {
+			enforced = true
+		}
+	}
+	return count, enforced, perPolicy
+}
+
+// postureCoverage serves GET /api/admin/posture/coverage.
+func (s *Server) postureCoverage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	// All enabled rules of enabled policies (small table; matched in Go).
+	rules, err := s.loadEnabledGuardrailRules(ctx)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
@@ -407,24 +435,11 @@ func (s *Server) postureCoverage(w http.ResponseWriter, r *http.Request) {
 
 		if cat.types != nil {
 			// Rule-based coverage.
-			perPolicy := map[int64]*postureCoveragePolicy{}
-			for _, ru := range rules {
-				if !cat.types[ru.ruleType] || !cat.targets[ru.target] {
-					continue
-				}
-				c.RuleCount++
-				pc, ok := perPolicy[ru.policyID]
-				if !ok {
-					pc = &postureCoveragePolicy{PolicyID: ru.policyID, PolicyName: ru.policyName, ScopeType: ru.scopeType}
-					perPolicy[ru.policyID] = pc
-				}
-				pc.Rules++
-				if ru.action == "block" || ru.action == "mask" {
-					c.Enforced = true
-				}
-			}
+			count, enforced, perPolicy := matchCategoryRules(rules, cat)
+			c.RuleCount = count
+			c.Enforced = enforced
 			for _, pc := range perPolicy {
-				c.CoveringPolicies = append(c.CoveringPolicies, *pc)
+				c.CoveringPolicies = append(c.CoveringPolicies, pc)
 			}
 			c.Evidence["matching_rules"] = int64(c.RuleCount)
 		} else {
