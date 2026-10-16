@@ -13,11 +13,12 @@ import (
 func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.pool.Query(r.Context(),
 		`SELECT b.id, b.owner_type, b.owner_id, b.tokens_limit, b.period,
-		        b.hard_cap_tokens, b.priority_multiplier, b.created_at,
-		        t.name, u.email
+		        b.hard_cap_tokens, b.priority_multiplier, b.shadow, b.created_at,
+		        t.name, u.email, k.label
 		 FROM budgets b
 		 LEFT JOIN teams t ON b.owner_type = 'team' AND t.id = b.owner_id
 		 LEFT JOIN users u ON b.owner_type = 'user' AND u.id = b.owner_id
+		 LEFT JOIN virtual_keys k ON b.owner_type = 'key' AND k.id = b.owner_id
 		 ORDER BY b.owner_type, b.owner_id`)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -28,10 +29,10 @@ func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 	budgets := []budget{}
 	for rows.Next() {
 		var b budget
-		var teamName, userEmail *string
+		var teamName, userEmail, keyLabel *string
 		if err := rows.Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
-			&b.HardCapTokens, &b.PriorityMultiplier, &b.CreatedAt,
-			&teamName, &userEmail); err != nil {
+			&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow, &b.CreatedAt,
+			&teamName, &userEmail, &keyLabel); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
@@ -39,6 +40,8 @@ func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 			b.OwnerName = *teamName
 		} else if userEmail != nil {
 			b.OwnerName = *userEmail
+		} else if keyLabel != nil {
+			b.OwnerName = *keyLabel
 		}
 
 		// Add consumption stats.
@@ -47,7 +50,7 @@ func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 		if b.TokensLimit > 0 {
 			b.UsageRatio = float64(consumed) / float64(b.TokensLimit)
 		}
-		b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, b.OwnerType, b.OwnerID, 0)
+		b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, 0, b.OwnerType, b.OwnerID, 0)
 		budgets = append(budgets, b)
 	}
 	if err := rows.Err(); err != nil {
@@ -58,12 +61,17 @@ func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 }
 
 type createBudgetRequest struct {
-	OwnerType          string `json:"owner_type"` // "team" or "user"
-	OwnerID            int64  `json:"owner_id"`
-	TokensLimit        int64  `json:"tokens_limit"`
-	Period             string `json:"period"` // "monthly" or "daily"
-	HardCapTokens      *int64 `json:"hard_cap_tokens"`
+	OwnerType string `json:"owner_type"` // "team", "user", or "key" (v2.5 B3)
+	OwnerID   int64  `json:"owner_id"`
+	// TokensLimit = 0 means "unlimited": no consumption limit — the row
+	// exists to carry the priority tier (v2.5 E3).
+	TokensLimit        int64    `json:"tokens_limit"`
+	Period             string   `json:"period"` // "monthly" or "daily"
+	HardCapTokens      *int64   `json:"hard_cap_tokens"`
 	PriorityMultiplier *float64 `json:"priority_multiplier"`
+	// Shadow is the v2.5 D1 shadow flag: would-be rejections are logged,
+	// the request is allowed.
+	Shadow bool `json:"shadow"`
 }
 
 // createBudget creates or replaces a budget for an owner.
@@ -72,12 +80,12 @@ func (s *Server) createBudget(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.OwnerType != "team" && req.OwnerType != "user" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_type must be 'team' or 'user'"})
+	if req.OwnerType != "team" && req.OwnerType != "user" && req.OwnerType != "key" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "owner_type must be 'team', 'user', or 'key'"})
 		return
 	}
-	if req.TokensLimit <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tokens_limit must be positive"})
+	if req.TokensLimit < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tokens_limit must be non-negative (0 = unlimited)"})
 		return
 	}
 	if req.Period != "monthly" && req.Period != "daily" {
@@ -88,12 +96,19 @@ func (s *Server) createBudget(w http.ResponseWriter, r *http.Request) {
 	multiplier := 1.0
 	if req.PriorityMultiplier != nil {
 		multiplier = *req.PriorityMultiplier
+		if multiplier <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "priority_multiplier must be positive"})
+			return
+		}
 	}
 
 	// Verify owner exists.
 	table := "teams"
-	if req.OwnerType == "user" {
+	switch req.OwnerType {
+	case "user":
 		table = "users"
+	case "key":
+		table = "virtual_keys"
 	}
 	var exists bool
 	err := s.pool.QueryRow(r.Context(),
@@ -106,18 +121,19 @@ func (s *Server) createBudget(w http.ResponseWriter, r *http.Request) {
 
 	var b budget
 	err = s.pool.QueryRow(r.Context(),
-		`INSERT INTO budgets (owner_type, owner_id, tokens_limit, period, hard_cap_tokens, priority_multiplier)
-		 VALUES ($1, $2, $3, $4, $5, $6)
+		`INSERT INTO budgets (owner_type, owner_id, tokens_limit, period, hard_cap_tokens, priority_multiplier, shadow)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
 		 ON CONFLICT (owner_type, owner_id) DO UPDATE SET
 		   tokens_limit = EXCLUDED.tokens_limit,
 		   period = EXCLUDED.period,
 		   hard_cap_tokens = EXCLUDED.hard_cap_tokens,
-		   priority_multiplier = EXCLUDED.priority_multiplier
+		   priority_multiplier = EXCLUDED.priority_multiplier,
+		   shadow = EXCLUDED.shadow
 		 RETURNING id, owner_type, owner_id, tokens_limit, period, hard_cap_tokens,
-		           priority_multiplier, created_at`,
-		req.OwnerType, req.OwnerID, req.TokensLimit, req.Period, req.HardCapTokens, multiplier,
+		           priority_multiplier, shadow, created_at`,
+		req.OwnerType, req.OwnerID, req.TokensLimit, req.Period, req.HardCapTokens, multiplier, req.Shadow,
 	).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
-		&b.HardCapTokens, &b.PriorityMultiplier, &b.CreatedAt)
+		&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow, &b.CreatedAt)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
@@ -129,7 +145,7 @@ func (s *Server) createBudget(w http.ResponseWriter, r *http.Request) {
 	if b.TokensLimit > 0 {
 		b.UsageRatio = float64(consumed) / float64(b.TokensLimit)
 	}
-	b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, b.OwnerType, b.OwnerID, 0)
+	b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, 0, b.OwnerType, b.OwnerID, 0)
 
 	writeJSON(w, http.StatusCreated, b)
 }

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -82,6 +83,10 @@ type queuedRequest struct {
 	enqueued  time.Time
 	ownerType string
 	ownerID   int64
+	// scope is the concurrency-cap bucket ("key:<id>" or "team:<id>") used by
+	// the v2.5 B2 max_parallel_requests admission check. Empty when no cap
+	// applies.
+	scope string
 	// deliver sends the queued request to the proxy handler. It receives the
 	// request itself (not a captured variable) so delivery never races the
 	// enqueueing goroutine's assignment.
@@ -152,7 +157,11 @@ type upstreamDispatcher struct {
 	mu       sync.Mutex
 	queue    priorityQueue
 	inFlight int
-	cond     *sync.Cond
+	// inFlightByScope counts in-flight (dispatched) requests per
+	// concurrency-cap scope (v2.5 B2 max_parallel_requests). Lazily
+	// initialized so test-constructed dispatchers need no setup.
+	inFlightByScope map[string]int
+	cond            *sync.Cond
 }
 
 // qosManager manages dispatchers for all upstream servers.
@@ -270,7 +279,7 @@ func (d *upstreamDispatcher) run() {
 
 		// Pop highest-weight request.
 		item := heap.Pop(&d.queue).(*queuedRequest)
-		d.inFlight++
+		d.countSlot(item)
 		d.updatePositions()
 		d.mu.Unlock()
 
@@ -280,35 +289,58 @@ func (d *upstreamDispatcher) run() {
 			if req.cancelled.Load() {
 				// Evicted between pop and delivery start — never deliver a
 				// request whose caller is already gone.
-				d.mu.Lock()
-				d.inFlight--
-				d.mu.Unlock()
-				d.cond.Broadcast()
+				d.releaseSlot(req)
 				close(req.done)
 				return
 			}
 			req.deliver(req)
-			d.mu.Lock()
-			d.inFlight--
-			d.mu.Unlock()
-			d.cond.Broadcast()
+			d.releaseSlot(req)
 			close(req.done)
 		}(item)
 	}
 }
 
+// countSlot increments the in-flight counters for a popped request (must
+// hold the lock).
+func (d *upstreamDispatcher) countSlot(req *queuedRequest) {
+	d.inFlight++
+	if req.scope != "" {
+		if d.inFlightByScope == nil {
+			d.inFlightByScope = make(map[string]int)
+		}
+		d.inFlightByScope[req.scope]++
+	}
+}
+
+// releaseSlot decrements the in-flight counters after delivery finishes (or
+// the request is evicted at pop time) and wakes the dispatcher loop.
+func (d *upstreamDispatcher) releaseSlot(req *queuedRequest) {
+	d.mu.Lock()
+	d.inFlight--
+	if req.scope != "" && d.inFlightByScope != nil {
+		d.inFlightByScope[req.scope]--
+		if d.inFlightByScope[req.scope] <= 0 {
+			delete(d.inFlightByScope, req.scope)
+		}
+	}
+	d.mu.Unlock()
+	d.cond.Broadcast()
+}
+
 // enqueue adds a request to the queue. The returned request's dispatched
 // channel closes when it leaves the queue and its done channel closes when
-// delivery finishes (or the request is cancelled while queued). If ctx is
-// cancelled while the request is still queued, the request is evicted — a
-// queued request whose caller is gone must never be dispatched (ghost
-// request).
-func (d *upstreamDispatcher) enqueue(ctx context.Context, weight float64, ownerType string, ownerID int64, deliver func(*queuedRequest)) (*queuedRequest, error) {
+// delivery finishes (or the request is cancelled while queued). scope is the
+// concurrency-cap bucket the request counts against once dispatched ("" when
+// no cap applies). If ctx is cancelled while the request is still queued, the
+// request is evicted — a queued request whose caller is gone must never be
+// dispatched (ghost request).
+func (d *upstreamDispatcher) enqueue(ctx context.Context, weight float64, ownerType string, ownerID int64, scope string, deliver func(*queuedRequest)) (*queuedRequest, error) {
 	req := &queuedRequest{
 		weight:     weight,
 		enqueued:   time.Now(),
 		ownerType:  ownerType,
 		ownerID:    ownerID,
+		scope:      scope,
 		deliver:    deliver,
 		dispatched: make(chan struct{}),
 		done:       make(chan struct{}),
@@ -408,6 +440,15 @@ func (d *upstreamDispatcher) inFlightCount() int {
 	return d.inFlight
 }
 
+// inFlightForScope returns how many requests in a concurrency-cap scope are
+// currently dispatched (executing). Used by the v2.5 B2 max_parallel_requests
+// admission check.
+func (d *upstreamDispatcher) inFlightForScope(scope string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.inFlightByScope[scope]
+}
+
 // ownerSnapshot returns per-owner queue aggregates: how many requests each
 // owner has queued, the best (smallest) queue position among them, and the
 // longest wait. Sorted by longest wait first (most urgent owner on top).
@@ -469,49 +510,85 @@ func periodStart(period string, now time.Time) time.Time {
 	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 }
 
-// getConsumption returns total tokens consumed by an owner in the current period.
+// getConsumption returns total tokens consumed by an owner in the current
+// period. Key-scope budgets (v2.5 B3) read consumption via virtual_key_id
+// (indexed); team/user budgets via (owner_type, owner_id).
 func getConsumption(ctx context.Context, pool *pgxpool.Pool, ownerType string, ownerID int64, period string) (int64, error) {
 	start := periodStart(period, time.Now())
 	var total int64
-	err := pool.QueryRow(ctx,
-		`SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0)
-		 FROM usage_events
-		 WHERE owner_type = $1 AND owner_id = $2 AND created_at >= $3`,
-		ownerType, ownerID, start,
-	).Scan(&total)
+	var err error
+	if ownerType == "key" {
+		err = pool.QueryRow(ctx,
+			`SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0)
+			 FROM usage_events
+			 WHERE virtual_key_id = $1 AND created_at >= $2`,
+			ownerID, start,
+		).Scan(&total)
+	} else {
+		err = pool.QueryRow(ctx,
+			`SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0)
+			 FROM usage_events
+			 WHERE owner_type = $1 AND owner_id = $2 AND created_at >= $3`,
+			ownerType, ownerID, start,
+		).Scan(&total)
+	}
 	return total, err
 }
 
-// getBudget loads the budget for an owner. Returns nil if no budget is set.
+// getBudget loads the budget for an owner. Returns (nil, nil) if no budget
+// is set.
 func getBudget(ctx context.Context, pool *pgxpool.Pool, ownerType string, ownerID int64) (*budget, error) {
 	var b budget
 	err := pool.QueryRow(ctx,
 		`SELECT id, owner_type, owner_id, tokens_limit, period, hard_cap_tokens,
-		        priority_multiplier, created_at
+		        priority_multiplier, shadow, created_at
 		 FROM budgets WHERE owner_type = $1 AND owner_id = $2`,
 		ownerType, ownerID,
 	).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
-		&b.HardCapTokens, &b.PriorityMultiplier, &b.CreatedAt)
+		&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow, &b.CreatedAt)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &b, nil
 }
 
+// resolveBudget loads the effective budget for a request (v2.5 B3): a budget
+// owned by the virtual key wins; otherwise the request owner's (team/user)
+// budget applies — the same key-first/team-fallback precedence as the rate
+// limits. keyID is 0 for callers that only have an owner (admin listing).
+func resolveBudget(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerType string, ownerID int64) (*budget, error) {
+	if keyID != 0 {
+		b, err := getBudget(ctx, pool, "key", keyID)
+		if err != nil {
+			return nil, err
+		}
+		if b != nil {
+			return b, nil
+		}
+	}
+	return getBudget(ctx, pool, ownerType, ownerID)
+}
+
 // budget is the API representation of a budget.
 type budget struct {
-	ID                 int64      `json:"id"`
-	OwnerType          string     `json:"owner_type"`
-	OwnerID            int64      `json:"owner_id"`
-	OwnerName          string     `json:"owner_name,omitempty"`
-	TokensLimit        int64      `json:"tokens_limit"`
-	Period             string     `json:"period"`
-	HardCapTokens      *int64     `json:"hard_cap_tokens"`
-	PriorityMultiplier float64    `json:"priority_multiplier"`
-	CreatedAt          time.Time  `json:"created_at"`
-	Consumed           int64      `json:"consumed,omitempty"`
-	UsageRatio         float64    `json:"usage_ratio,omitempty"`
-	CurrentWeight      float64    `json:"current_weight,omitempty"`
+	ID                 int64   `json:"id"`
+	OwnerType          string  `json:"owner_type"`
+	OwnerID            int64   `json:"owner_id"`
+	OwnerName          string  `json:"owner_name,omitempty"`
+	TokensLimit        int64   `json:"tokens_limit"`
+	Period             string  `json:"period"`
+	HardCapTokens      *int64  `json:"hard_cap_tokens"`
+	PriorityMultiplier float64 `json:"priority_multiplier"`
+	// Shadow is the v2.5 D1 shadow flag: a would-be rejection is logged,
+	// the request is allowed.
+	Shadow        bool      `json:"shadow"`
+	CreatedAt     time.Time `json:"created_at"`
+	Consumed      int64     `json:"consumed,omitempty"`
+	UsageRatio    float64   `json:"usage_ratio,omitempty"`
+	CurrentWeight float64   `json:"current_weight,omitempty"`
 }
 
 // hardCapRejection describes a hard-cap rejection with the standard
@@ -521,16 +598,20 @@ type hardCapRejection struct {
 	Remaining     int64 // always 0 — the owner is at or over the cap
 	ResetUnix     int64 // unix time when the budget period resets
 	RetryAfterSec int   // seconds until the period resets
+	// Shadow is the budget's D1 flag: the proxy logs the verdict and allows
+	// the request instead of rejecting.
+	Shadow bool
 }
 
-// checkHardCap returns a hardCapRejection if the owner is at or over their
-// hard cap, or nil if they are within limits.
-func checkHardCap(ctx context.Context, pool *pgxpool.Pool, ownerType string, ownerID int64) (*hardCapRejection, error) {
-	b, err := getBudget(ctx, pool, ownerType, ownerID)
+// checkHardCap returns a hardCapRejection if the effective budget (v2.5 B3:
+// key budget wins, owner budget is the fallback) is at or over its hard cap,
+// or nil if the owner is within limits.
+func checkHardCap(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerType string, ownerID int64) (*hardCapRejection, error) {
+	b, err := resolveBudget(ctx, pool, keyID, ownerType, ownerID)
 	if err != nil || b == nil || b.HardCapTokens == nil {
 		return nil, err
 	}
-	consumed, err := getConsumption(ctx, pool, ownerType, ownerID, b.Period)
+	consumed, err := getConsumption(ctx, pool, b.OwnerType, b.OwnerID, b.Period)
 	if err != nil {
 		return nil, err
 	}
@@ -550,16 +631,29 @@ func checkHardCap(ctx context.Context, pool *pgxpool.Pool, ownerType string, own
 		Remaining:     0,
 		ResetUnix:     reset.Unix(),
 		RetryAfterSec: int(reset.Sub(now).Seconds()),
+		Shadow:        b.Shadow,
 	}, nil
 }
 
-// computeOwnerWeight calculates the current fair-share weight for an owner.
-func computeOwnerWeight(ctx context.Context, pool *pgxpool.Pool, ownerType string, ownerID int64, queueWait time.Duration) float64 {
-	b, err := getBudget(ctx, pool, ownerType, ownerID)
-	if err != nil || b == nil || b.TokensLimit <= 0 {
+// computeOwnerWeight calculates the current fair-share weight for an owner
+// (v2.5 B3: the key's budget wins, the team's is the fallback). A budget with
+// tokens_limit = 0 is "unlimited" — the row exists to carry the priority
+// tier (E3), so the multiplier scales full priority.
+func computeOwnerWeight(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerType string, ownerID int64, queueWait time.Duration) float64 {
+	b, err := resolveBudget(ctx, pool, keyID, ownerType, ownerID)
+	if err != nil || b == nil {
 		return 1.0 // no budget = full priority
 	}
-	consumed, err := getConsumption(ctx, pool, ownerType, ownerID, b.Period)
+	if b.TokensLimit <= 0 {
+		// Unlimited budget carrying only a tier: the multiplier scales full
+		// priority (same floor as computeWeight).
+		w := b.PriorityMultiplier
+		if w < 0.01 {
+			w = 0.01
+		}
+		return w
+	}
+	consumed, err := getConsumption(ctx, pool, b.OwnerType, b.OwnerID, b.Period)
 	if err != nil {
 		return 1.0
 	}

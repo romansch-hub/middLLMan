@@ -42,6 +42,8 @@ export default function Keys() {
   const [providerID, setProviderID] = useState<string>("");
   const [rpmLimit, setRpmLimit] = useState("");
   const [tpmLimit, setTpmLimit] = useState("");
+  const [maxParallel, setMaxParallel] = useState("");
+  const [rateShadow, setRateShadow] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   // After creation, show the plaintext key once.
@@ -81,6 +83,8 @@ export default function Keys() {
     setProviderID("");
     setRpmLimit("");
     setTpmLimit("");
+    setMaxParallel("");
+    setRateShadow(false);
   };
 
   const onSubmit = async (e: FormEvent) => {
@@ -95,6 +99,8 @@ export default function Keys() {
         upstream_server_id: number;
         rpm_limit?: number;
         tpm_limit?: number;
+        max_parallel_requests?: number;
+        rate_limit_shadow?: boolean;
       } = {
         label,
         upstream_server_id: Number(providerID),
@@ -106,6 +112,9 @@ export default function Keys() {
       }
       if (rpmLimit.trim() !== "") input.rpm_limit = Number(rpmLimit);
       if (tpmLimit.trim() !== "") input.tpm_limit = Number(tpmLimit);
+      if (maxParallel.trim() !== "")
+        input.max_parallel_requests = Number(maxParallel);
+      if (rateShadow) input.rate_limit_shadow = true;
       const created = await createKey(input);
       setCreatedKey(created);
       setCopied(false);
@@ -313,7 +322,28 @@ export default function Keys() {
                 className={inputClass}
               />
             </label>
+            <label className="block text-sm text-slate-400">
+              Max parallel requests (optional)
+              <input
+                type="number"
+                min={0}
+                placeholder="unlimited"
+                value={maxParallel}
+                onChange={(e) => setMaxParallel(e.target.value)}
+                className={inputClass}
+              />
+            </label>
           </div>
+          <label className="mt-4 flex items-center gap-2 text-sm text-slate-400">
+            <input
+              type="checkbox"
+              checked={rateShadow}
+              onChange={(e) => setRateShadow(e.target.checked)}
+              className="rounded border-white/10 bg-[#0f1115]"
+            />
+            Shadow mode — would-be rate-limit rejections are logged, requests
+            are allowed
+          </label>
           {scope === "user" && (
             <p className="mt-3 text-xs text-slate-500">
               Personal keys are an enterprise feature and require a valid

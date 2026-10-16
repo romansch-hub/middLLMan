@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -46,8 +47,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Look up the key, its upstream, owner info, rate-limit settings,
-	// and decrypt the upstream API key.
+	// 2. Look up the key, its upstream, owner info, QoS settings (v2.5 B1
+	// rate limits, B2 concurrency cap, D1 shadow flags), and decrypt the
+	// upstream API key.
 	var (
 		baseURL         string
 		apiKeyEncrypted *string
@@ -59,19 +61,26 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		keyTPM          *int64
 		teamRPM         *int64
 		teamTPM         *int64
+		keyMaxParallel  *int64
+		teamMaxParallel *int64
+		keyShadow       bool
+		teamShadow      bool
 	)
 	err := s.pool.QueryRow(r.Context(),
 		`SELECT u.base_url, u.api_key_encrypted, k.id,
 		        CASE WHEN k.team_id IS NOT NULL THEN 'team' ELSE 'user' END,
 		        COALESCE(k.team_id, k.user_id), k.upstream_server_id,
-		        k.rpm_limit, k.tpm_limit, t.rpm_limit, t.tpm_limit
+		        k.rpm_limit, k.tpm_limit, t.rpm_limit, t.tpm_limit,
+		        k.max_parallel_requests, t.max_parallel_requests,
+		        k.rate_limit_shadow, COALESCE(t.rate_limit_shadow, false)
 		 FROM virtual_keys k
 		 JOIN upstream_servers u ON u.id = k.upstream_server_id
 		 LEFT JOIN teams t ON t.id = k.team_id
 		 WHERE k.key_hash = $1 AND k.revoked_at IS NULL`,
 		hashKey(key),
 	).Scan(&baseURL, &apiKeyEncrypted, &keyID, &ownerType, &ownerID, &upstreamID,
-		&keyRPM, &keyTPM, &teamRPM, &teamTPM)
+		&keyRPM, &keyTPM, &teamRPM, &teamTPM,
+		&keyMaxParallel, &teamMaxParallel, &keyShadow, &teamShadow)
 	if err == pgx.ErrNoRows {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or revoked key"})
 		return
@@ -108,40 +117,78 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 
 	// 3c. Rate limits (v2.5 B1): TPM primary, RPM secondary — key first,
 	// team fallback. Runs before the hard cap and the QoS queue so abusive
-	// traffic never burns a fair-share slot.
+	// traffic never burns a fair-share slot. With rate-limit shadow mode
+	// (v2.5 D1) a would-be rejection is logged and the request is allowed.
 	teamID := int64(0)
 	if ownerType == "team" {
 		teamID = ownerID
 	}
+	rateShadow := keyShadow || teamShadow
 	rpmScope, rpmLimit, tpmScope, tpmLimit := resolveRateLimits(keyID, teamID, keyRPM, keyTPM, teamRPM, teamTPM)
+	// chargeScope is the TPM bucket the post-response exact-charge correction
+	// lands in. A shadow-allowed request was never admitted, so its charge
+	// must not pollute the window the shadow verdicts are computed against.
+	chargeScope := tpmScope
 	if rej := s.ratelimits.admit(rpmScope, rpmLimit, tpmScope, tpmLimit, promptEstimate, time.Now()); rej != nil {
-		writeLimitRejection(w, rej.Limit, rej.Remaining, rej.ResetUnix, rej.RetryAfterSec,
-			fmt.Sprintf("rate limit exceeded (%s)", rej.Kind))
-		return
+		if rateShadow {
+			log.Printf("qos: shadow rate-limit verdict: key=%d kind=%s limit=%d remaining=%d reset=%d (request allowed)",
+				keyID, rej.Kind, rej.Limit, rej.Remaining, rej.ResetUnix)
+			chargeScope = ""
+		} else {
+			writeLimitRejection(w, rej.Limit, rej.Remaining, rej.ResetUnix, rej.RetryAfterSec,
+				fmt.Sprintf("rate limit exceeded (%s)", rej.Kind))
+			return
+		}
 	}
 
-	// 3d. QoS: hard-cap check, then queue through the dispatcher.
-	if rej, err := checkHardCap(r.Context(), s.pool, ownerType, ownerID); err == nil && rej != nil {
-		writeLimitRejection(w, rej.Limit, rej.Remaining, rej.ResetUnix, rej.RetryAfterSec, "hard budget cap exceeded")
-		return
-	}
-
+	// 3d. Resolve the dispatcher (the concurrency-cap check below needs its
+	// in-flight counters) and the effective concurrency cap (v2.5 B2): key
+	// first, team fallback.
 	dispatcher, err := s.qos.getDispatcher(r.Context(), upstreamID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	concScope, concLimit := resolveScopedLimit(keyID, teamID, keyMaxParallel, teamMaxParallel)
+
+	// 3e. Concurrency cap (v2.5 B2, the LiteLLM max_parallel_requests
+	// analog): the dispatcher counts in-flight (dispatched) requests per
+	// scope; at the cap the request is rejected with 429 + Retry-After.
+	// Shadowed like the rate limits above (D1). The cap applies to the
+	// queued path only — queue_bypass forwards directly and is not counted.
+	if concLimit > 0 && int64(dispatcher.inFlightForScope(concScope)) >= concLimit {
+		if rateShadow {
+			log.Printf("qos: shadow concurrency verdict: key=%d scope=%s limit=%d (request allowed)",
+				keyID, concScope, concLimit)
+		} else {
+			writeLimitRejection(w, concLimit, 0, time.Now().Add(time.Second).Unix(), 1,
+				"concurrency limit exceeded (max_parallel_requests)")
+			return
+		}
+	}
+
+	// 3f. QoS: hard-cap check (v2.5 B3 per-key budgets resolve key first,
+	// team fallback), then queue through the dispatcher.
+	if rej, err := checkHardCap(r.Context(), s.pool, keyID, ownerType, ownerID); err == nil && rej != nil {
+		if rej.Shadow {
+			log.Printf("qos: shadow hard-cap verdict: owner=%s/%d limit=%d reset=%d (request allowed)",
+				ownerType, ownerID, rej.Limit, rej.ResetUnix)
+		} else {
+			writeLimitRejection(w, rej.Limit, rej.Remaining, rej.ResetUnix, rej.RetryAfterSec, "hard budget cap exceeded")
+			return
+		}
+	}
 
 	if dispatcher.bypass {
 		// Queue bypass: forward directly (rate limits still applied above).
-		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, tpmScope)
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope)
 		return
 	}
 
 	// Compute the static fair-share weight and enqueue. The dispatcher
 	// adds the aging bonus dynamically while the request waits, so
 	// long-queued requests gain priority over fresher arrivals.
-	weight := computeOwnerWeight(r.Context(), s.pool, ownerType, ownerID, 0)
+	weight := computeOwnerWeight(r.Context(), s.pool, keyID, ownerType, ownerID, 0)
 
 	// The delivery closure sets the queue headers from the dispatcher's
 	// goroutine: setting them from this handler would race the dispatcher
@@ -151,10 +198,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	proxyForward := func(q *queuedRequest) {
 		w.Header().Set("X-middLLMan-Queue-Position", fmt.Sprintf("%d", dispatcher.position(q)))
 		w.Header().Set("X-middLLMan-Weight", fmt.Sprintf("%.4f", weight))
-		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, tpmScope)
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope)
 	}
 
-	queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, proxyForward)
+	queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, concScope, proxyForward)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return

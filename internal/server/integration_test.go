@@ -559,16 +559,16 @@ func TestIntegrationBudgetValidation(t *testing.T) {
 		t.Errorf("invalid owner_type: status %d, want 400", resp.StatusCode)
 	}
 
-	// Non-positive tokens_limit.
+	// Negative tokens_limit (0 is valid: "unlimited", a tier-only budget row).
 	resp = doJSON(t, client, baseURL, "POST", "/api/admin/budgets", map[string]any{
 		"owner_type":   "team",
 		"owner_id":     1,
-		"tokens_limit": 0,
+		"tokens_limit": -1,
 		"period":       "monthly",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("zero tokens_limit: status %d, want 400", resp.StatusCode)
+		t.Errorf("negative tokens_limit: status %d, want 400", resp.StatusCode)
 	}
 
 	// Invalid period.
@@ -1282,5 +1282,881 @@ func TestIntegrationPerKeyRateLimits(t *testing.T) {
 	}
 	if got := r7.Header.Get("X-RateLimit-Limit"); got != "1" {
 		t.Errorf("X-RateLimit-Limit = %q, want 1 (rpm)", got)
+	}
+}
+
+// TestIntegrationPerKeyConcurrencyCap proves v2.5 milestone B2: per-key
+// max_parallel_requests — the dispatcher counts in-flight requests per
+// scope, an over-cap admission gets 429 + Retry-After + X-RateLimit-*, a
+// team-level cap is a shared bucket across the team's keys, and keys without
+// a cap are unaffected.
+func TestIntegrationPerKeyConcurrencyCap(t *testing.T) {
+	upstream, received, release := blockingUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":                    "conc-upstream",
+		"base_url":                upstream.URL,
+		"max_concurrent_requests": 4,
+		"queue_bypass":            false,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var upstreamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &upstreamResp)
+
+	chatBody := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+	proxyReq := func(key string) *http.Request {
+		req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+		if err != nil {
+			t.Fatalf("new proxy request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		return req
+	}
+	createKey := func(teamID, upstreamID int64, label string, maxParallel any) string {
+		payload := map[string]any{
+			"label":              label,
+			"team_id":            teamID,
+			"upstream_server_id": upstreamID,
+		}
+		if maxParallel != nil {
+			payload["max_parallel_requests"] = maxParallel
+		}
+		resp := doJSON(t, client, baseURL, "POST", "/api/admin/keys", payload)
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("create key %s: status %d, body %s", label, resp.StatusCode, body)
+		}
+		var keyResp struct {
+			Key         string `json:"key"`
+			MaxParallel *int64 `json:"max_parallel_requests"`
+		}
+		decodeRespJSON(t, resp, &keyResp)
+		return keyResp.Key
+	}
+
+	// --- Part 1: per-key cap (key A capped at 1 parallel request) ---
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "conc-team"})
+	var team1 struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team1)
+	keyA := createKey(team1.ID, upstreamResp.ID, "conc-key-a", 1)
+	keyB := createKey(team1.ID, upstreamResp.ID, "conc-key-b", nil)
+
+	// Request via A occupies the key's single slot (blocked at the upstream).
+	blockerDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq(keyA))
+		if err != nil {
+			t.Errorf("blocker request: %v", err)
+		}
+		blockerDone <- r
+	}()
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never received the blocker request")
+	}
+
+	// Second request via A: in-flight(key A) = 1 >= cap 1 → 429.
+	r2, err := client.Do(proxyReq(keyA))
+	if err != nil {
+		t.Fatalf("over-cap request: %v", err)
+	}
+	body2, _ := io.ReadAll(r2.Body)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("key A second request: status %d, want 429, body %s", r2.StatusCode, body2)
+	}
+	if got := r2.Header.Get("X-RateLimit-Limit"); got != "1" {
+		t.Errorf("X-RateLimit-Limit = %q, want 1", got)
+	}
+	if ra := r2.Header.Get("Retry-After"); ra == "" {
+		t.Error("429 should include Retry-After")
+	}
+
+	// Key B has no cap: dispatched immediately despite A's slot being taken.
+	bDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq(keyB))
+		if err != nil {
+			t.Errorf("key B request: %v", err)
+		}
+		bDone <- r
+	}()
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("key B was not dispatched (cap leaked across keys)")
+	}
+
+	// Release: both in-flight requests complete.
+	close(release)
+	blockerResp := <-blockerDone
+	bResp := <-bDone
+	if blockerResp == nil || bResp == nil {
+		t.Fatal("a proxied request failed")
+	}
+	blockerResp.Body.Close()
+	bResp.Body.Close()
+	if blockerResp.StatusCode != http.StatusOK {
+		t.Errorf("blocker status = %d, want 200", blockerResp.StatusCode)
+	}
+	if bResp.StatusCode != http.StatusOK {
+		t.Errorf("key B status = %d, want 200", bResp.StatusCode)
+	}
+
+	// --- Part 2: team-level cap is a shared bucket across the team's keys ---
+	upstream2, received2, release2 := blockingUpstream(t)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":                    "conc-upstream-2",
+		"base_url":                upstream2.URL,
+		"max_concurrent_requests": 4,
+		"queue_bypass":            false,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create upstream 2: status %d, body %s", resp.StatusCode, body)
+	}
+	var upstream2Resp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &upstream2Resp)
+
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{
+		"name":                  "conc-team-shared",
+		"max_parallel_requests": 1,
+	})
+	var team2 struct {
+		ID          int64  `json:"id"`
+		MaxParallel *int64 `json:"max_parallel_requests"`
+	}
+	decodeRespJSON(t, resp, &team2)
+	if team2.MaxParallel == nil || *team2.MaxParallel != 1 {
+		t.Fatalf("team max_parallel_requests = %v, want 1", team2.MaxParallel)
+	}
+
+	keyC := createKey(team2.ID, upstream2Resp.ID, "conc-key-c", nil)
+	keyD := createKey(team2.ID, upstream2Resp.ID, "conc-key-d", nil)
+
+	// C's request blocks at the upstream (in-flight team bucket = 1).
+	cDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq(keyC))
+		if err != nil {
+			t.Errorf("key C blocker request: %v", err)
+		}
+		cDone <- r
+	}()
+	select {
+	case <-received2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream 2 never received the blocker request")
+	}
+
+	// D shares the team bucket: 1 >= 1 → 429.
+	r4, err := client.Do(proxyReq(keyD))
+	if err != nil {
+		t.Fatalf("key D request: %v", err)
+	}
+	body4, _ := io.ReadAll(r4.Body)
+	r4.Body.Close()
+	if r4.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("key D request: status %d, want 429 (team bucket shared across keys), body %s", r4.StatusCode, body4)
+	}
+	if got := r4.Header.Get("X-RateLimit-Limit"); got != "1" {
+		t.Errorf("X-RateLimit-Limit = %q, want 1 (team cap)", got)
+	}
+
+	close(release2)
+	cResp := <-cDone
+	if cResp == nil {
+		t.Fatal("key C blocker request failed")
+	}
+	cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK {
+		t.Errorf("key C status = %d, want 200", cResp.StatusCode)
+	}
+}
+
+// TestIntegrationPerKeyBudgets proves v2.5 milestone B3: per-key budgets —
+// a key-scope budget row wins over the team's (key-first, team-fallback),
+// key consumption is read via virtual_key_id, keys without a key budget
+// fall back to the team budget, and tokens_limit = 0 is a valid "unlimited"
+// (tier-only) budget.
+func TestIntegrationPerKeyBudgets(t *testing.T) {
+	upstream := mockUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":     "budget-upstream",
+		"base_url": upstream.URL,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var upstreamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &upstreamResp)
+
+	chatBody := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+	doProxy := func(key string) *http.Response {
+		req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+		if err != nil {
+			t.Fatalf("new proxy request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		r, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("proxy request: %v", err)
+		}
+		return r
+	}
+	createKey := func(teamID int64, label string) (int64, string) {
+		resp := doJSON(t, client, baseURL, "POST", "/api/admin/keys", map[string]any{
+			"label":              label,
+			"team_id":            teamID,
+			"upstream_server_id": upstreamResp.ID,
+		})
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("create key %s: status %d, body %s", label, resp.StatusCode, body)
+		}
+		var keyResp struct {
+			ID  int64  `json:"id"`
+			Key string `json:"key"`
+		}
+		decodeRespJSON(t, resp, &keyResp)
+		return keyResp.ID, keyResp.Key
+	}
+	expectStatus := func(resp *http.Response, want int, what string) {
+		t.Helper()
+		if resp.StatusCode != want {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("%s: status %d, want %d, body %s", what, resp.StatusCode, want, body)
+		}
+	}
+
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "budget-team"})
+	var team1 struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team1)
+	// Team budget with a generous hard cap (1M) — effectively unlimited.
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/budgets", map[string]any{
+		"owner_type":      "team",
+		"owner_id":        team1.ID,
+		"tokens_limit":    10000000,
+		"period":          "monthly",
+		"hard_cap_tokens": 1000000,
+	})
+	expectStatus(resp, http.StatusCreated, "create team budget")
+	resp.Body.Close()
+
+	keyAID, keyA := createKey(team1.ID, "budget-key-a")
+	_, keyB := createKey(team1.ID, "budget-key-b")
+
+	// Key budget on A: hard cap 40 (each mock response consumes 49 tokens).
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/budgets", map[string]any{
+		"owner_type":      "key",
+		"owner_id":        keyAID,
+		"tokens_limit":    1000000,
+		"period":          "monthly",
+		"hard_cap_tokens": 40,
+	})
+	expectStatus(resp, http.StatusCreated, "create key budget")
+	resp.Body.Close()
+
+	// Request 1 via A: under the key's cap → 200 (49 tokens recorded for the key).
+	r1 := doProxy(keyA)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("key A first request: status %d, want 200", r1.StatusCode)
+	}
+	// Request 2 via A: 49 >= 40 → 429 — the key's cap fires, not the team's
+	// 1M cap (key budget wins over team budget).
+	r2 := doProxy(keyA)
+	body2, _ := io.ReadAll(r2.Body)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("key A second request: status %d, want 429, body %s", r2.StatusCode, body2)
+	}
+	if got := r2.Header.Get("X-RateLimit-Limit"); got != "40" {
+		t.Errorf("X-RateLimit-Limit = %q, want 40 (the key's cap, not the team's 1M)", got)
+	}
+
+	// Key B has no key budget: falls back to the team budget (1M) → 200.
+	r3 := doProxy(keyB)
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusOK {
+		t.Errorf("key B request: status %d, want 200 (team fallback)", r3.StatusCode)
+	}
+
+	// tokens_limit = 0 is a valid "unlimited" budget (tier-only row): the
+	// multiplier scales full priority.
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/keys", map[string]any{
+		"label":              "budget-key-c",
+		"team_id":            team1.ID,
+		"upstream_server_id": upstreamResp.ID,
+	})
+	var keyCResp struct {
+		ID  int64  `json:"id"`
+		Key string `json:"key"`
+	}
+	decodeRespJSON(t, resp, &keyCResp)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/budgets", map[string]any{
+		"owner_type":          "key",
+		"owner_id":            keyCResp.ID,
+		"tokens_limit":        0,
+		"period":              "monthly",
+		"priority_multiplier": 2,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create unlimited key budget: status %d, body %s", resp.StatusCode, body)
+	}
+	var unlimitedBudget struct {
+		TokensLimit        int64   `json:"tokens_limit"`
+		PriorityMultiplier float64 `json:"priority_multiplier"`
+		CurrentWeight      float64 `json:"current_weight"`
+	}
+	decodeRespJSON(t, resp, &unlimitedBudget)
+	if unlimitedBudget.TokensLimit != 0 {
+		t.Errorf("unlimited budget tokens_limit = %d, want 0", unlimitedBudget.TokensLimit)
+	}
+	if unlimitedBudget.PriorityMultiplier != 2 {
+		t.Errorf("unlimited budget priority_multiplier = %v, want 2", unlimitedBudget.PriorityMultiplier)
+	}
+	if unlimitedBudget.CurrentWeight != 2 {
+		t.Errorf("unlimited budget current_weight = %v, want 2 (tier scales full priority)", unlimitedBudget.CurrentWeight)
+	}
+	// No hard cap → requests pass.
+	r4 := doProxy(keyCResp.Key)
+	r4.Body.Close()
+	if r4.StatusCode != http.StatusOK {
+		t.Errorf("key C request: status %d, want 200 (unlimited budget)", r4.StatusCode)
+	}
+
+	// The budgets list shows the key-scope row with the key's label and the
+	// key's own consumption (49 tokens via virtual_key_id).
+	resp = doJSON(t, client, baseURL, "GET", "/api/admin/budgets", nil)
+	var budgets []struct {
+		OwnerType          string  `json:"owner_type"`
+		OwnerID            int64   `json:"owner_id"`
+		OwnerName          string  `json:"owner_name"`
+		TokensLimit        int64   `json:"tokens_limit"`
+		Consumed           int64   `json:"consumed"`
+		PriorityMultiplier float64 `json:"priority_multiplier"`
+	}
+	decodeRespJSON(t, resp, &budgets)
+	var keyRow *struct {
+		OwnerType          string  `json:"owner_type"`
+		OwnerID            int64   `json:"owner_id"`
+		OwnerName          string  `json:"owner_name"`
+		TokensLimit        int64   `json:"tokens_limit"`
+		Consumed           int64   `json:"consumed"`
+		PriorityMultiplier float64 `json:"priority_multiplier"`
+	}
+	for i := range budgets {
+		if budgets[i].OwnerType == "key" && budgets[i].OwnerID == keyAID {
+			keyRow = &budgets[i]
+		}
+	}
+	if keyRow == nil {
+		t.Fatalf("no key-scope budget row for key %d in %+v", keyAID, budgets)
+	}
+	if keyRow.OwnerName != "budget-key-a" {
+		t.Errorf("key budget owner_name = %q, want budget-key-a", keyRow.OwnerName)
+	}
+	if keyRow.Consumed != 49 {
+		t.Errorf("key budget consumed = %d, want 49 (read via virtual_key_id)", keyRow.Consumed)
+	}
+	if keyRow.TokensLimit != 1000000 || keyRow.PriorityMultiplier != 1 {
+		t.Errorf("key budget row = limit %d multiplier %v, want 1000000 / 1",
+			keyRow.TokensLimit, keyRow.PriorityMultiplier)
+	}
+}
+
+// TestIntegrationShadowMode proves v2.5 milestone D1: with shadow enabled,
+// would-be rejections (rate limit, concurrency cap, hard budget cap) are
+// logged and the request is allowed; without shadow the same setups reject,
+// and shadowed requests still meter normally.
+func TestIntegrationShadowMode(t *testing.T) {
+	upstream := mockUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":     "shadow-upstream",
+		"base_url": upstream.URL,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var upstreamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &upstreamResp)
+
+	// 96 chars of content → prompt estimate 25 tokens; each mock response
+	// charges exactly 49, so after one request the TPM window holds 49.
+	chatBody := `{"model":"test-model","messages":[{"role":"user","content":"` + strings.Repeat("a", 96) + `"}]}`
+	doProxy := func(key string) *http.Response {
+		req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+		if err != nil {
+			t.Fatalf("new proxy request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		r, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("proxy request: %v", err)
+		}
+		return r
+	}
+	createKey := func(teamID int64, label string, extra map[string]any) string {
+		payload := map[string]any{
+			"label":              label,
+			"team_id":            teamID,
+			"upstream_server_id": upstreamResp.ID,
+		}
+		for k, v := range extra {
+			payload[k] = v
+		}
+		resp := doJSON(t, client, baseURL, "POST", "/api/admin/keys", payload)
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("create key %s: status %d, body %s", label, resp.StatusCode, body)
+		}
+		var keyResp struct {
+			Key string `json:"key"`
+		}
+		decodeRespJSON(t, resp, &keyResp)
+		return keyResp.Key
+	}
+
+	// --- Part 1: rate-limit shadow on a key (TPM 50, shadow on) ---
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "shadow-team"})
+	var team1 struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team1)
+	keyShadow := createKey(team1.ID, "shadow-key", map[string]any{
+		"tpm_limit":         50,
+		"rate_limit_shadow": true,
+	})
+	keyCtrl := createKey(team1.ID, "ctrl-key", map[string]any{"tpm_limit": 50})
+
+	// Request 1: admitted (estimate 25 ≤ 50), exact 49 charged.
+	r1 := doProxy(keyShadow)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("shadow key first request: status %d, want 200", r1.StatusCode)
+	}
+	// Requests 2 and 3: 49 used + estimate 25 > 50 → would be 429; shadow
+	// logs the verdict and allows.
+	for i, r := range []*http.Response{doProxy(keyShadow), doProxy(keyShadow)} {
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Errorf("shadow key request %d: status %d, want 200 (shadow allows would-be rejections)", i+2, r.StatusCode)
+		}
+	}
+	// Control key without shadow: the second request is rejected.
+	c1 := doProxy(keyCtrl)
+	c1.Body.Close()
+	if c1.StatusCode != http.StatusOK {
+		t.Fatalf("control key first request: status %d, want 200", c1.StatusCode)
+	}
+	c2 := doProxy(keyCtrl)
+	c2.Body.Close()
+	if c2.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("control key second request: status %d, want 429 (no shadow)", c2.StatusCode)
+	}
+
+	// --- Part 2: hard-cap shadow on a team budget (cap 40, shadow on) ---
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "shadow-cap-team"})
+	var team2 struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team2)
+	key2 := createKey(team2.ID, "shadow-cap-key", nil)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/budgets", map[string]any{
+		"owner_type":      "team",
+		"owner_id":        team2.ID,
+		"tokens_limit":    1000000,
+		"period":          "monthly",
+		"hard_cap_tokens": 40,
+		"shadow":          true,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create shadow budget: status %d, body %s", resp.StatusCode, body)
+	}
+	resp.Body.Close()
+	// First request: 0 < 40 → passes normally (49 tokens recorded).
+	s1 := doProxy(key2)
+	s1.Body.Close()
+	if s1.StatusCode != http.StatusOK {
+		t.Fatalf("shadow-cap first request: status %d, want 200", s1.StatusCode)
+	}
+	// Second request: 49 >= 40 → would be 429; shadow allows.
+	s2 := doProxy(key2)
+	s2.Body.Close()
+	if s2.StatusCode != http.StatusOK {
+		t.Errorf("shadow-cap second request: status %d, want 200 (shadow allows would-be hard-cap rejection)", s2.StatusCode)
+	}
+
+	// Shadowed requests still meter: 3 (shadow key) + 1 (control, admitted)
+	// + 2 (shadow-cap) = 6 usage events.
+	resp = doJSON(t, client, baseURL, "GET", "/api/admin/usage", nil)
+	var usageEvents []struct {
+		TotalTokens int64 `json:"total_tokens"`
+	}
+	decodeRespJSON(t, resp, &usageEvents)
+	if len(usageEvents) != 6 {
+		t.Errorf("usage events = %d, want 6 (shadowed requests still meter; the 429 control request does not)", len(usageEvents))
+	}
+
+	// --- Part 3: concurrency-cap shadow (cap 1 + shadow on a blocking upstream) ---
+	blocking, received, release := blockingUpstream(t)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":                    "shadow-conc-upstream",
+		"base_url":                blocking.URL,
+		"max_concurrent_requests": 1,
+		"queue_bypass":            false,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create blocking upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var blockingResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &blockingResp)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "shadow-conc-team"})
+	var team3 struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team3)
+	// Keys are create-only for limits, so create the key directly against
+	// the blocking upstream.
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/keys", map[string]any{
+		"label":                 "shadow-conc-key",
+		"team_id":               team3.ID,
+		"upstream_server_id":    blockingResp.ID,
+		"max_parallel_requests": 1,
+		"rate_limit_shadow":     true,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create blocking key: status %d, body %s", resp.StatusCode, body)
+	}
+	var key3Resp struct {
+		Key string `json:"key"`
+	}
+	decodeRespJSON(t, resp, &key3Resp)
+
+	blockerDone := make(chan *http.Response, 1)
+	go func() {
+		blockerDone <- doProxy(key3Resp.Key)
+	}()
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking upstream never received the blocker request")
+	}
+
+	// Second request: in-flight = 1 >= cap 1 → would be 429; shadow allows
+	// and the request queues behind the blocker.
+	secondDone := make(chan *http.Response, 1)
+	go func() {
+		secondDone <- doProxy(key3Resp.Key)
+	}()
+	// Wait until the second request is queued (past admission).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp = doJSON(t, client, baseURL, "GET", "/api/admin/qos", nil)
+		var qosResp struct {
+			Upstreams []struct {
+				UpstreamID int64 `json:"upstream_id"`
+				QueueDepth int   `json:"queue_depth"`
+			} `json:"upstreams"`
+		}
+		decodeRespJSON(t, resp, &qosResp)
+		queued := false
+		for _, u := range qosResp.Upstreams {
+			if u.UpstreamID == blockingResp.ID && u.QueueDepth == 1 {
+				queued = true
+			}
+		}
+		if queued {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second request never queued (shadow should have allowed it past admission)")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	close(release)
+	blockerResp := <-blockerDone
+	secondResp := <-secondDone
+	if blockerResp == nil || secondResp == nil {
+		t.Fatal("a proxied request failed")
+	}
+	blockerResp.Body.Close()
+	secondResp.Body.Close()
+	if blockerResp.StatusCode != http.StatusOK {
+		t.Errorf("blocker status = %d, want 200", blockerResp.StatusCode)
+	}
+	if secondResp.StatusCode != http.StatusOK {
+		t.Errorf("second request: status %d, want 200 (shadow allows would-be concurrency rejection)", secondResp.StatusCode)
+	}
+}
+
+// TestIntegrationTeamPriorityTier proves v2.5 milestone E3 (OSS half): the
+// admin assigns a built-in priority tier at team creation; the tier writes
+// priority_multiplier on the team's budget row (tokens_limit = 0 =
+// unlimited), an update rewrites only the multiplier, and the tier scales
+// the team's fair-share weight end to end.
+func TestIntegrationTeamPriorityTier(t *testing.T) {
+	_, client, baseURL := setupIntegrationTest(t)
+
+	// Invalid tier → 400.
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{
+		"name":          "bad-tier-team",
+		"priority_tier": "platinum",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("invalid tier: status %d, want 400", resp.StatusCode)
+	}
+
+	// Create with tier "low".
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{
+		"name":          "low-team",
+		"priority_tier": "low",
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create low team: status %d, body %s", resp.StatusCode, body)
+	}
+	var lowTeam struct {
+		ID                 int64   `json:"id"`
+		PriorityTier       string  `json:"priority_tier"`
+		PriorityMultiplier float64 `json:"priority_multiplier"`
+	}
+	decodeRespJSON(t, resp, &lowTeam)
+	if lowTeam.PriorityTier != "low" {
+		t.Errorf("priority_tier = %q, want low", lowTeam.PriorityTier)
+	}
+	if lowTeam.PriorityMultiplier != 0.5 {
+		t.Errorf("priority_multiplier = %v, want 0.5", lowTeam.PriorityMultiplier)
+	}
+
+	// The tier wrote a budget row: tokens_limit = 0 (unlimited), and the
+	// multiplier scales full priority (current_weight = 0.5).
+	type budgetRow struct {
+		OwnerType          string  `json:"owner_type"`
+		OwnerID            int64   `json:"owner_id"`
+		TokensLimit        int64   `json:"tokens_limit"`
+		PriorityMultiplier float64 `json:"priority_multiplier"`
+		CurrentWeight      float64 `json:"current_weight"`
+	}
+	findTeamBudget := func(teamID int64) *budgetRow {
+		t.Helper()
+		resp := doJSON(t, client, baseURL, "GET", "/api/admin/budgets", nil)
+		var budgets []budgetRow
+		decodeRespJSON(t, resp, &budgets)
+		for i := range budgets {
+			if budgets[i].OwnerType == "team" && budgets[i].OwnerID == teamID {
+				return &budgets[i]
+			}
+		}
+		return nil
+	}
+	row := findTeamBudget(lowTeam.ID)
+	if row == nil {
+		t.Fatal("no budget row written for the tiered team")
+	}
+	if row.TokensLimit != 0 {
+		t.Errorf("tier budget row tokens_limit = %d, want 0 (unlimited)", row.TokensLimit)
+	}
+	if row.PriorityMultiplier != 0.5 {
+		t.Errorf("tier budget row priority_multiplier = %v, want 0.5", row.PriorityMultiplier)
+	}
+	if row.CurrentWeight != 0.5 {
+		t.Errorf("tier budget row current_weight = %v, want 0.5 (tier scales full priority)", row.CurrentWeight)
+	}
+
+	// Update the tier: only the multiplier changes.
+	resp = doJSON(t, client, baseURL, "PATCH", fmt.Sprintf("/api/admin/teams/%d", lowTeam.ID), map[string]any{
+		"name":          "low-team",
+		"priority_tier": "critical",
+	})
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("update team tier: status %d, body %s", resp.StatusCode, body)
+	}
+	var updated struct {
+		PriorityTier       string  `json:"priority_tier"`
+		PriorityMultiplier float64 `json:"priority_multiplier"`
+	}
+	decodeRespJSON(t, resp, &updated)
+	if updated.PriorityTier != "critical" || updated.PriorityMultiplier != 10 {
+		t.Errorf("after update: tier = %q multiplier = %v, want critical / 10", updated.PriorityTier, updated.PriorityMultiplier)
+	}
+	row = findTeamBudget(lowTeam.ID)
+	if row == nil || row.PriorityMultiplier != 10 || row.TokensLimit != 0 {
+		t.Errorf("budget row after update = %+v, want multiplier 10, tokens_limit 0", row)
+	}
+
+	// --- Weight end to end: the tier scales the queued request's weight ---
+	upstream, received, release := blockingUpstream(t)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":                    "tier-upstream",
+		"base_url":                upstream.URL,
+		"max_concurrent_requests": 1,
+		"queue_bypass":            false,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create tier upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var upstreamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &upstreamResp)
+
+	chatBody := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+	proxyReq := func(key string) *http.Request {
+		req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+		if err != nil {
+			t.Fatalf("new proxy request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		return req
+	}
+	createKey := func(teamID int64, label string) string {
+		resp := doJSON(t, client, baseURL, "POST", "/api/admin/keys", map[string]any{
+			"label":              label,
+			"team_id":            teamID,
+			"upstream_server_id": upstreamResp.ID,
+		})
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("create key %s: status %d, body %s", label, resp.StatusCode, body)
+		}
+		var keyResp struct {
+			Key string `json:"key"`
+		}
+		decodeRespJSON(t, resp, &keyResp)
+		return keyResp.Key
+	}
+
+	// low-team now has tier critical (10×); create a fresh low-tier team and
+	// a normal (untiered) team for the weight comparison.
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{
+		"name":          "weight-low-team",
+		"priority_tier": "low",
+	})
+	var teamLow struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &teamLow)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "weight-normal-team"})
+	var teamNormal struct {
+		ID                 int64   `json:"id"`
+		PriorityTier       string  `json:"priority_tier"`
+		PriorityMultiplier float64 `json:"priority_multiplier"`
+	}
+	decodeRespJSON(t, resp, &teamNormal)
+	if teamNormal.PriorityTier != "normal" || teamNormal.PriorityMultiplier != 1 {
+		t.Errorf("untiered team: tier = %q multiplier = %v, want normal / 1", teamNormal.PriorityTier, teamNormal.PriorityMultiplier)
+	}
+	keyLow := createKey(teamLow.ID, "weight-low-key")
+	keyNormal := createKey(teamNormal.ID, "weight-normal-key")
+
+	// The blocker occupies the single concurrency slot.
+	blockerDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq(keyNormal))
+		if err != nil {
+			t.Errorf("blocker request: %v", err)
+		}
+		blockerDone <- r
+	}()
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never received the blocker request")
+	}
+
+	// One queued request per team; both complete after release carrying
+	// their enqueue-time fair-share weight.
+	lowDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq(keyLow))
+		if err != nil {
+			t.Errorf("low-tier request: %v", err)
+		}
+		lowDone <- r
+	}()
+	normalDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq(keyNormal))
+		if err != nil {
+			t.Errorf("normal-tier request: %v", err)
+		}
+		normalDone <- r
+	}()
+
+	close(release)
+	blockerResp := <-blockerDone
+	lowResp := <-lowDone
+	normalResp := <-normalDone
+	if blockerResp == nil || lowResp == nil || normalResp == nil {
+		t.Fatal("a proxied request failed")
+	}
+	blockerResp.Body.Close()
+	lowResp.Body.Close()
+	normalResp.Body.Close()
+	for _, r := range []*http.Response{blockerResp, lowResp, normalResp} {
+		if r.StatusCode != http.StatusOK {
+			t.Errorf("status = %d, want 200", r.StatusCode)
+		}
+	}
+	if got := lowResp.Header.Get("X-middLLMan-Weight"); got != "0.5000" {
+		t.Errorf("low-tier weight header = %q, want 0.5000", got)
+	}
+	if got := normalResp.Header.Get("X-middLLMan-Weight"); got != "1.0000" {
+		t.Errorf("normal-tier weight header = %q, want 1.0000", got)
 	}
 }

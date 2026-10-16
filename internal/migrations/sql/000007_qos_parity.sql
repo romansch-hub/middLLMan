@@ -3,6 +3,7 @@
 -- One migration carries the whole v2.5 B/D bundle (per
 -- docs/plan-v2.5-industry-parity.md, Sequencing):
 --   B1: per-key/per-team rate-limit settings (RPM/TPM)
+--   B2: per-key/per-team concurrency caps (max_parallel_requests)
 --   B3: budgets.owner_type gains 'key' (per-key budgets — the CHECK is
 --       relaxed here so the B3 code needs no further migration)
 --   D1: shadow flags on budgets and on rate limits (consumed when D1 lands)
@@ -17,6 +18,14 @@ ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS rpm_limit BIGINT;
 ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS tpm_limit BIGINT;
 ALTER TABLE teams ADD COLUMN IF NOT EXISTS rpm_limit BIGINT;
 ALTER TABLE teams ADD COLUMN IF NOT EXISTS tpm_limit BIGINT;
+
+-- B2: concurrency caps (the LiteLLM max_parallel_requests analog). NULL = no
+-- cap; the key's value wins and the team's value is the shared fallback. The
+-- dispatcher counts in-flight (dispatched) requests per scope; the cap is
+-- checked at admission on the queued path (queue_bypass forwards directly
+-- and is not counted).
+ALTER TABLE virtual_keys ADD COLUMN IF NOT EXISTS max_parallel_requests BIGINT;
+ALTER TABLE teams ADD COLUMN IF NOT EXISTS max_parallel_requests BIGINT;
 
 -- D1: shadow mode (evaluate + log the would-be verdict, allow the request).
 ALTER TABLE budgets ADD COLUMN IF NOT EXISTS shadow BOOLEAN NOT NULL DEFAULT false;

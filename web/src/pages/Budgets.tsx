@@ -3,11 +3,13 @@ import {
   createBudget,
   deleteBudget,
   listBudgets,
+  listKeys,
   listTeams,
   listUsers,
   type AdminUser,
   type Budget,
   type Team,
+  type VirtualKey,
 } from "../lib/admin";
 
 const inputClass =
@@ -42,29 +44,33 @@ export default function Budgets() {
   const [budgets, setBudgets] = useState<Budget[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
   const [users, setUsers] = useState<AdminUser[]>([]);
+  const [keys, setKeys] = useState<VirtualKey[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [showForm, setShowForm] = useState(false);
-  const [ownerType, setOwnerType] = useState<"team" | "user">("team");
+  const [ownerType, setOwnerType] = useState<"team" | "user" | "key">("team");
   const [ownerID, setOwnerID] = useState("");
   const [tokensLimit, setTokensLimit] = useState("");
   const [period, setPeriod] = useState<"monthly" | "daily">("monthly");
   const [hardCap, setHardCap] = useState("");
   const [priorityMultiplier, setPriorityMultiplier] = useState("1");
+  const [shadow, setShadow] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const load = async () => {
     setError(null);
     try {
-      const [b, t, u] = await Promise.all([
+      const [b, t, u, k] = await Promise.all([
         listBudgets(),
         listTeams(),
         listUsers(),
+        listKeys(),
       ]);
       setBudgets(b);
       setTeams(t);
       setUsers(u);
+      setKeys(k);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load budgets.");
     } finally {
@@ -84,6 +90,7 @@ export default function Budgets() {
     setPeriod("monthly");
     setHardCap("");
     setPriorityMultiplier("1");
+    setShadow(false);
   };
 
   const onSubmit = async (e: FormEvent) => {
@@ -92,12 +99,13 @@ export default function Budgets() {
     setSubmitting(true);
     try {
       const input: {
-        owner_type: "team" | "user";
+        owner_type: "team" | "user" | "key";
         owner_id: number;
         tokens_limit: number;
         period: "monthly" | "daily";
         hard_cap_tokens?: number;
         priority_multiplier?: number;
+        shadow?: boolean;
       } = {
         owner_type: ownerType,
         owner_id: Number(ownerID),
@@ -107,6 +115,7 @@ export default function Budgets() {
       if (hardCap !== "") input.hard_cap_tokens = Number(hardCap);
       const mult = Number(priorityMultiplier);
       if (!Number.isNaN(mult)) input.priority_multiplier = mult;
+      if (shadow) input.shadow = true;
       await createBudget(input);
       resetForm();
       await load();
@@ -134,7 +143,16 @@ export default function Budgets() {
     }
   };
 
-  const owners = ownerType === "team" ? teams : users;
+  const ownerOptions: { id: number; label: string }[] =
+    ownerType === "team"
+      ? teams.map((t) => ({ id: t.id, label: t.name }))
+      : ownerType === "key"
+        ? keys
+            .filter((k) => !k.revoked_at)
+            .map((k) => ({ id: k.id, label: k.label }))
+        : users.map((u) => ({ id: u.id, label: u.email }));
+  const ownerTypeLabel =
+    ownerType === "team" ? "Team" : ownerType === "key" ? "Key" : "User";
 
   return (
     <div>
@@ -180,17 +198,18 @@ export default function Budgets() {
               <select
                 value={ownerType}
                 onChange={(e) => {
-                  setOwnerType(e.target.value as "team" | "user");
+                  setOwnerType(e.target.value as "team" | "user" | "key");
                   setOwnerID("");
                 }}
                 className={inputClass}
               >
                 <option value="team">Team</option>
                 <option value="user">User</option>
+                <option value="key">Virtual key</option>
               </select>
             </label>
             <label className="block text-sm text-slate-400">
-              {ownerType === "team" ? "Team" : "User"}
+              {ownerTypeLabel}
               <select
                 required
                 value={ownerID}
@@ -198,13 +217,11 @@ export default function Budgets() {
                 className={inputClass}
               >
                 <option value="">
-                  Select {ownerType === "team" ? "a team" : "a user"}…
+                  Select {ownerTypeLabel.toLowerCase()}…
                 </option>
-                {owners.map((o) => (
+                {ownerOptions.map((o) => (
                   <option key={o.id} value={o.id}>
-                    {ownerType === "team"
-                      ? (o as Team).name
-                      : (o as AdminUser).email}
+                    {o.label}
                   </option>
                 ))}
               </select>
@@ -214,8 +231,8 @@ export default function Budgets() {
               <input
                 type="number"
                 required
-                min={1}
-                placeholder="10000000"
+                min={0}
+                placeholder="10000000 (0 = unlimited)"
                 value={tokensLimit}
                 onChange={(e) => setTokensLimit(e.target.value)}
                 className={inputClass}
@@ -256,10 +273,22 @@ export default function Budgets() {
               />
             </label>
           </div>
+          <label className="mt-4 flex items-center gap-2 text-sm text-slate-400">
+            <input
+              type="checkbox"
+              checked={shadow}
+              onChange={(e) => setShadow(e.target.checked)}
+              className="rounded border-white/10 bg-[#0f1115]"
+            />
+            Shadow mode — would-be hard-cap rejections are logged, requests are
+            allowed
+          </label>
           <p className="mt-3 text-xs text-slate-500">
             Hard cap: when consumption reaches the cap, requests are rejected
             with 429 until the period resets. Priority multiplier scales the
-            owner's fair-share weight (&gt;1 = higher priority).
+            owner's fair-share weight (&gt;1 = higher priority). Token limit 0 =
+            unlimited: the budget carries only the priority multiplier. A
+            key's budget wins over its team's.
           </p>
           <div className="mt-6 flex gap-3">
             <button type="submit" disabled={submitting} className={buttonClass}>
@@ -281,6 +310,7 @@ export default function Budgets() {
               <th className="px-4 py-3 font-medium">Period</th>
               <th className="px-4 py-3 font-medium">Hard cap</th>
               <th className="px-4 py-3 font-medium">Priority</th>
+              <th className="px-4 py-3 font-medium">Mode</th>
               <th className="px-4 py-3 font-medium w-48">Consumption</th>
               <th className="px-4 py-3 font-medium">Weight</th>
               <th className="px-4 py-3 font-medium text-right">Actions</th>
@@ -289,13 +319,13 @@ export default function Budgets() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={8} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={9} className="px-4 py-6 text-center text-slate-500">
                   Loading…
                 </td>
               </tr>
             ) : budgets.length === 0 ? (
               <tr>
-                <td colSpan={8} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={9} className="px-4 py-6 text-center text-slate-500">
                   No budgets yet. Owners without a budget get full priority.
                 </td>
               </tr>
@@ -312,7 +342,9 @@ export default function Budgets() {
                       {b.owner_name ?? `#${b.owner_id}`}
                     </td>
                     <td className="px-4 py-3 text-slate-300">
-                      {formatNumber(b.tokens_limit)}
+                      {b.tokens_limit === 0
+                        ? "Unlimited"
+                        : formatNumber(b.tokens_limit)}
                     </td>
                     <td className="px-4 py-3 text-slate-300 capitalize">
                       {b.period}
@@ -324,18 +356,33 @@ export default function Budgets() {
                       {b.priority_multiplier.toFixed(1)}×
                     </td>
                     <td className="px-4 py-3">
-                      <div className="flex items-center gap-2">
-                        <div className="h-1.5 w-24 overflow-hidden rounded-full bg-white/10">
-                          <div
-                            className={`h-full ${ratioColor(ratio)}`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                        <span className="text-xs text-slate-400">
-                          {formatNumber(b.consumed ?? 0)} /{" "}
-                          {formatNumber(b.tokens_limit)} ({pct.toFixed(0)}%)
+                      {b.shadow ? (
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs text-amber-300">
+                          Shadow
                         </span>
-                      </div>
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3">
+                      {b.tokens_limit === 0 ? (
+                        <span className="text-xs text-slate-400">
+                          {formatNumber(b.consumed ?? 0)} (unlimited)
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <div className="h-1.5 w-24 overflow-hidden rounded-full bg-white/10">
+                            <div
+                              className={`h-full ${ratioColor(ratio)}`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                          <span className="text-xs text-slate-400">
+                            {formatNumber(b.consumed ?? 0)} /{" "}
+                            {formatNumber(b.tokens_limit)} ({pct.toFixed(0)}%)
+                          </span>
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-slate-300">
                       {(b.current_weight ?? 1).toFixed(2)}

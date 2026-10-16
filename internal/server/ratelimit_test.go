@@ -70,6 +70,32 @@ func TestResolveRateLimits(t *testing.T) {
 	}
 }
 
+func TestResolveScopedLimit(t *testing.T) {
+	tests := []struct {
+		name          string
+		keyID, teamID int64
+		keyVal        *int64
+		teamVal       *int64
+		wantScope     string
+		wantLimit     int64
+	}{
+		{"key wins", 7, 3, int64ptr(2), int64ptr(5), "key:7", 2},
+		{"team fallback", 7, 3, nil, int64ptr(5), "team:3", 5},
+		{"explicit zero falls back", 7, 3, int64ptr(0), int64ptr(5), "team:3", 5},
+		{"no limit anywhere", 7, 3, nil, nil, "key:7", 0},
+		{"personal key ignores team", 9, 0, nil, int64ptr(5), "key:9", 0},
+		{"team zero is still the scope", 7, 3, nil, int64ptr(0), "team:3", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scope, limit := resolveScopedLimit(tt.keyID, tt.teamID, tt.keyVal, tt.teamVal)
+			if scope != tt.wantScope || limit != tt.wantLimit {
+				t.Errorf("resolveScopedLimit = (%s %d), want (%s %d)", scope, limit, tt.wantScope, tt.wantLimit)
+			}
+		})
+	}
+}
+
 func TestRateLimiterRPM(t *testing.T) {
 	l := newRateLimiter()
 	now := time.Now()

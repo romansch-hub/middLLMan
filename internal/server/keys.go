@@ -18,18 +18,24 @@ import (
 // virtualKey is the admin API representation of a virtual key. The plaintext
 // key is only present in the create response (field Key).
 type virtualKey struct {
-	ID               int64      `json:"id"`
-	Label            string     `json:"label"`
-	TeamID           *int64     `json:"team_id"`
-	TeamName         *string    `json:"team_name"`
-	UserID           *int64     `json:"user_id"`
-	UserEmail        *string    `json:"user_email"`
-	UpstreamServerID int64      `json:"upstream_server_id"`
-	UpstreamName     string     `json:"upstream_name"`
-	RpmLimit         *int64     `json:"rpm_limit"`
-	TpmLimit         *int64     `json:"tpm_limit"`
-	CreatedAt        time.Time  `json:"created_at"`
-	RevokedAt        *time.Time `json:"revoked_at"`
+	ID               int64   `json:"id"`
+	Label            string  `json:"label"`
+	TeamID           *int64  `json:"team_id"`
+	TeamName         *string `json:"team_name"`
+	UserID           *int64  `json:"user_id"`
+	UserEmail        *string `json:"user_email"`
+	UpstreamServerID int64   `json:"upstream_server_id"`
+	UpstreamName     string  `json:"upstream_name"`
+	RpmLimit         *int64  `json:"rpm_limit"`
+	TpmLimit         *int64  `json:"tpm_limit"`
+	// MaxParallelRequests is the v2.5 B2 concurrency cap (LiteLLM
+	// max_parallel_requests analog); NULL = no cap.
+	MaxParallelRequests *int64 `json:"max_parallel_requests"`
+	// RateLimitShadow is the v2.5 D1 shadow flag: would-be rate-limit
+	// rejections are logged, the request is allowed.
+	RateLimitShadow bool       `json:"rate_limit_shadow"`
+	CreatedAt       time.Time  `json:"created_at"`
+	RevokedAt       *time.Time `json:"revoked_at"`
 	// Key holds the plaintext key; populated only on creation.
 	Key string `json:"key,omitempty"`
 }
@@ -41,10 +47,13 @@ type createKeyRequest struct {
 	UpstreamServerID int64  `json:"upstream_server_id"`
 	RPM              *int64 `json:"rpm_limit"`
 	TPM              *int64 `json:"tpm_limit"`
+	MaxParallel      *int64 `json:"max_parallel_requests"`
+	RateLimitShadow  bool   `json:"rate_limit_shadow"`
 }
 
 const keyColumns = `k.id, k.label, k.team_id, t.name, k.user_id, usr.email,
-	k.upstream_server_id, u.name, k.rpm_limit, k.tpm_limit, k.created_at, k.revoked_at`
+	k.upstream_server_id, u.name, k.rpm_limit, k.tpm_limit,
+	k.max_parallel_requests, k.rate_limit_shadow, k.created_at, k.revoked_at`
 
 const keyJoins = `FROM virtual_keys k
 	LEFT JOIN teams t ON t.id = k.team_id
@@ -65,7 +74,8 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 		var k virtualKey
 		if err := rows.Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
 			&k.UserID, &k.UserEmail, &k.UpstreamServerID, &k.UpstreamName,
-			&k.RpmLimit, &k.TpmLimit, &k.CreatedAt, &k.RevokedAt); err != nil {
+			&k.RpmLimit, &k.TpmLimit, &k.MaxParallelRequests, &k.RateLimitShadow,
+			&k.CreatedAt, &k.RevokedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
@@ -97,9 +107,14 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rate limits (v2.5 B1): optional, non-negative; NULL = no limit.
+	// Rate limits (v2.5 B1) and concurrency cap (B2): optional,
+	// non-negative; NULL = no limit.
 	if (req.RPM != nil && *req.RPM < 0) || (req.TPM != nil && *req.TPM < 0) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rate limits must be non-negative"})
+		return
+	}
+	if req.MaxParallel != nil && *req.MaxParallel < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max_parallel_requests must be non-negative"})
 		return
 	}
 
@@ -164,9 +179,10 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 
 	var id int64
 	err = s.pool.QueryRow(r.Context(),
-		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id, user_id, rpm_limit, tpm_limit)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id, user_id, rpm_limit, tpm_limit, max_parallel_requests, rate_limit_shadow)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
 		encrypted, keyHash, label, req.UpstreamServerID, req.TeamID, req.UserID, req.RPM, req.TPM,
+		req.MaxParallel, req.RateLimitShadow,
 	).Scan(&id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -214,7 +230,8 @@ func (s *Server) getKey(ctx context.Context, id int64) (*virtualKey, error) {
 		`SELECT `+keyColumns+` `+keyJoins+` WHERE k.id = $1`, id,
 	).Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
 		&k.UserID, &k.UserEmail, &k.UpstreamServerID, &k.UpstreamName,
-		&k.RpmLimit, &k.TpmLimit, &k.CreatedAt, &k.RevokedAt)
+		&k.RpmLimit, &k.TpmLimit, &k.MaxParallelRequests, &k.RateLimitShadow,
+		&k.CreatedAt, &k.RevokedAt)
 	if err != nil {
 		return nil, err
 	}

@@ -45,28 +45,30 @@ type rateLimitRejection struct {
 	RetryAfterSec int    // seconds until ResetUnix (min 1)
 }
 
+// resolveScopedLimit applies key-first/team-fallback resolution to one limit
+// dimension (v2.5 B1 rate limits, B2 concurrency caps): the key's value wins;
+// otherwise the team's value is the fallback and the bucket is shared by all
+// the team's keys. The returned scope is the bucket the limit counts against.
+// teamID is 0 for personal (user) keys. A limit of 0 (or NULL on both levels)
+// means "no limit" for the dimension.
+func resolveScopedLimit(keyID, teamID int64, keyVal, teamVal *int64) (scope string, limit int64) {
+	scope = fmt.Sprintf("key:%d", keyID)
+	if keyVal != nil {
+		limit = *keyVal
+	}
+	if limit <= 0 && teamID != 0 && teamVal != nil {
+		limit = *teamVal
+		scope = fmt.Sprintf("team:%d", teamID)
+	}
+	return scope, limit
+}
+
 // resolveRateLimits computes the effective limits for a key: each dimension
 // (RPM, TPM) falls back from the key's own setting to the team's, and the
-// bucket scope is the level the limit came from. teamID is 0 for personal
-// (user) keys. A limit of 0 means "no limit" for that dimension.
+// bucket scope is the level the limit came from.
 func resolveRateLimits(keyID, teamID int64, keyRPM, keyTPM, teamRPM, teamTPM *int64) (rpmScope string, rpmLimit int64, tpmScope string, tpmLimit int64) {
-	rpmScope, tpmScope = fmt.Sprintf("key:%d", keyID), fmt.Sprintf("key:%d", keyID)
-	if keyRPM != nil {
-		rpmLimit = *keyRPM
-	}
-	if keyTPM != nil {
-		tpmLimit = *keyTPM
-	}
-	if teamID != 0 {
-		if rpmLimit <= 0 && teamRPM != nil {
-			rpmLimit = *teamRPM
-			rpmScope = fmt.Sprintf("team:%d", teamID)
-		}
-		if tpmLimit <= 0 && teamTPM != nil {
-			tpmLimit = *teamTPM
-			tpmScope = fmt.Sprintf("team:%d", teamID)
-		}
-	}
+	rpmScope, rpmLimit = resolveScopedLimit(keyID, teamID, keyRPM, teamRPM)
+	tpmScope, tpmLimit = resolveScopedLimit(keyID, teamID, keyTPM, teamTPM)
 	return rpmScope, rpmLimit, tpmScope, tpmLimit
 }
 

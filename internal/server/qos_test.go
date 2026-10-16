@@ -175,7 +175,7 @@ func TestDispatcherCancelEvictsQueuedRequest(t *testing.T) {
 	// Occupy the single slot.
 	blockerRelease := make(chan struct{})
 	blockerIn := make(chan struct{}, 1)
-	req1, err := d.enqueue(context.Background(), 1.0, "team", 1, func(_ *queuedRequest) {
+	req1, err := d.enqueue(context.Background(), 1.0, "team", 1, "team:1", func(_ *queuedRequest) {
 		blockerIn <- struct{}{}
 		<-blockerRelease
 	})
@@ -190,7 +190,7 @@ func TestDispatcherCancelEvictsQueuedRequest(t *testing.T) {
 
 	// Second request queues behind it.
 	delivered2 := make(chan struct{}, 1)
-	req2, err := d.enqueue(context.Background(), 1.0, "team", 1, func(_ *queuedRequest) {
+	req2, err := d.enqueue(context.Background(), 1.0, "team", 1, "team:1", func(_ *queuedRequest) {
 		delivered2 <- struct{}{}
 	})
 	if err != nil {
@@ -236,7 +236,7 @@ func TestEnqueueContextCancelEvicts(t *testing.T) {
 
 	blockerRelease := make(chan struct{})
 	blockerIn := make(chan struct{}, 1)
-	if _, err := d.enqueue(context.Background(), 1.0, "team", 1, func(_ *queuedRequest) {
+	if _, err := d.enqueue(context.Background(), 1.0, "team", 1, "team:1", func(_ *queuedRequest) {
 		blockerIn <- struct{}{}
 		<-blockerRelease
 	}); err != nil {
@@ -250,7 +250,7 @@ func TestEnqueueContextCancelEvicts(t *testing.T) {
 
 	ctx, cancelCtx := context.WithCancel(context.Background())
 	delivered := make(chan struct{}, 1)
-	req, err := d.enqueue(ctx, 1.0, "team", 1, func(_ *queuedRequest) {
+	req, err := d.enqueue(ctx, 1.0, "team", 1, "team:1", func(_ *queuedRequest) {
 		delivered <- struct{}{}
 	})
 	if err != nil {
@@ -291,7 +291,7 @@ func TestDispatcherDispatchSignalsBeforeDeliveryCompletes(t *testing.T) {
 
 	release := make(chan struct{})
 	entered := make(chan struct{}, 1)
-	req, err := d.enqueue(context.Background(), 1.0, "team", 1, func(_ *queuedRequest) {
+	req, err := d.enqueue(context.Background(), 1.0, "team", 1, "team:1", func(_ *queuedRequest) {
 		entered <- struct{}{}
 		<-release
 	})
@@ -321,6 +321,80 @@ func TestDispatcherDispatchSignalsBeforeDeliveryCompletes(t *testing.T) {
 	case <-req.done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("done not closed after delivery completed")
+	}
+}
+
+// TestDispatcherScopeInFlightCounting proves the v2.5 B2 concurrency-cap
+// counter: dispatched requests are counted per scope, queued requests are
+// not counted until dispatched, evicting a queued request touches nothing,
+// and the count is released when delivery finishes.
+func TestDispatcherScopeInFlightCounting(t *testing.T) {
+	d := newTestDispatcher(2) // two concurrency slots
+
+	release := make(chan struct{})
+	entered := make(chan struct{}, 4)
+	deliver := func(_ *queuedRequest) {
+		entered <- struct{}{}
+		<-release
+	}
+
+	// Two requests in scope "key:1" (fill both slots), one in "team:2"
+	// (queues), one unscoped (queues).
+	reqA1, err := d.enqueue(context.Background(), 1.0, "team", 1, "key:1", deliver)
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	reqA2, err := d.enqueue(context.Background(), 1.0, "team", 1, "key:1", deliver)
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	reqB, err := d.enqueue(context.Background(), 1.0, "team", 2, "team:2", deliver)
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	reqU, err := d.enqueue(context.Background(), 1.0, "user", 9, "", deliver)
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	// Both slots fill with the two "key:1" requests (FIFO within equal weight).
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("request not dispatched")
+		}
+	}
+	if got := d.inFlightForScope("key:1"); got != 2 {
+		t.Errorf("inFlightForScope(key:1) = %d, want 2", got)
+	}
+	if got := d.inFlightForScope("team:2"); got != 0 {
+		t.Errorf("inFlightForScope(team:2) = %d, want 0 (still queued, not counted)", got)
+	}
+	if got := d.inFlightCount(); got != 2 {
+		t.Errorf("inFlightCount = %d, want 2", got)
+	}
+
+	// Evicting a queued request must not touch the counters (never counted).
+	d.cancel(reqB)
+	if got := d.inFlightForScope("team:2"); got != 0 {
+		t.Errorf("inFlightForScope(team:2) after cancel = %d, want 0", got)
+	}
+
+	// Release the deliveries: the scope count drops back to zero.
+	close(release)
+	for _, req := range []*queuedRequest{reqA1, reqA2, reqU} {
+		select {
+		case <-req.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("done not closed after release")
+		}
+	}
+	if got := d.inFlightForScope("key:1"); got != 0 {
+		t.Errorf("inFlightForScope(key:1) after release = %d, want 0", got)
+	}
+	if got := d.inFlightCount(); got != 0 {
+		t.Errorf("inFlightCount after release = %d, want 0", got)
 	}
 }
 

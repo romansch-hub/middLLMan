@@ -31,6 +31,9 @@ export default function Teams() {
   const [name, setName] = useState("");
   const [rpmLimit, setRpmLimit] = useState("");
   const [tpmLimit, setTpmLimit] = useState("");
+  const [maxParallel, setMaxParallel] = useState("");
+  const [rateShadow, setRateShadow] = useState(false);
+  const [priorityTier, setPriorityTier] = useState("normal");
   const [submitting, setSubmitting] = useState(false);
 
   const load = async () => {
@@ -54,6 +57,9 @@ export default function Teams() {
     setName("");
     setRpmLimit("");
     setTpmLimit("");
+    setMaxParallel("");
+    setRateShadow(false);
+    setPriorityTier("normal");
   };
 
   const startEdit = (t: Team) => {
@@ -62,6 +68,14 @@ export default function Teams() {
     setName(t.name);
     setRpmLimit(t.rpm_limit != null ? String(t.rpm_limit) : "");
     setTpmLimit(t.tpm_limit != null ? String(t.tpm_limit) : "");
+    setMaxParallel(
+      t.max_parallel_requests != null ? String(t.max_parallel_requests) : "",
+    );
+    setRateShadow(t.rate_limit_shadow);
+    // The server reports the built-in tier name; a custom multiplier (set
+    // via the Budgets page) reports "" — keep it selected so saving does
+    // not silently reset it.
+    setPriorityTier(t.priority_tier || "custom");
     setError(null);
   };
 
@@ -74,9 +88,16 @@ export default function Teams() {
         name: string;
         rpm_limit?: number;
         tpm_limit?: number;
+        max_parallel_requests?: number;
+        rate_limit_shadow?: boolean;
+        priority_tier?: string;
       } = { name };
       if (rpmLimit.trim() !== "") input.rpm_limit = Number(rpmLimit);
       if (tpmLimit.trim() !== "") input.tpm_limit = Number(tpmLimit);
+      if (maxParallel.trim() !== "")
+        input.max_parallel_requests = Number(maxParallel);
+      if (rateShadow) input.rate_limit_shadow = true;
+      if (priorityTier !== "custom") input.priority_tier = priorityTier;
       if (editing) {
         await updateTeam(editing.id, input);
       } else {
@@ -154,6 +175,37 @@ export default function Teams() {
           </label>
           <div className="mt-4 grid gap-4 sm:grid-cols-2">
             <label className="block text-sm text-slate-400">
+              Priority tier
+              <select
+                value={priorityTier}
+                onChange={(e) => setPriorityTier(e.target.value)}
+                className={inputClass}
+              >
+                <option value="critical">Critical (×10)</option>
+                <option value="high">High (×2)</option>
+                <option value="normal">Normal (×1)</option>
+                <option value="low">Low (×0.5)</option>
+                {editing &&
+                  editing.priority_tier === "" &&
+                  editing.priority_multiplier !== 1 && (
+                    <option value="custom" disabled>
+                      Custom (×{editing.priority_multiplier}) — set on Budgets
+                    </option>
+                  )}
+              </select>
+            </label>
+            <label className="block text-sm text-slate-400">
+              Max parallel requests (optional)
+              <input
+                type="number"
+                min={0}
+                placeholder="unlimited"
+                value={maxParallel}
+                onChange={(e) => setMaxParallel(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="block text-sm text-slate-400">
               RPM limit (optional)
               <input
                 type="number"
@@ -176,6 +228,21 @@ export default function Teams() {
               />
             </label>
           </div>
+          <label className="mt-4 flex items-center gap-2 text-sm text-slate-400">
+            <input
+              type="checkbox"
+              checked={rateShadow}
+              onChange={(e) => setRateShadow(e.target.checked)}
+              className="rounded border-white/10 bg-[#0f1115]"
+            />
+            Shadow mode — would-be rate-limit rejections are logged, requests
+            are allowed
+          </label>
+          <p className="mt-3 text-xs text-slate-500">
+            The priority tier scales the team's fair-share queue weight. RPM /
+            TPM / max parallel limits are per team and shared by the team's
+            keys; set per-key overrides when creating a key.
+          </p>
           <div className="mt-6 flex gap-3">
             <button type="submit" disabled={submitting} className={buttonClass}>
               {submitting
@@ -200,6 +267,7 @@ export default function Teams() {
           <thead className="border-b border-white/10 text-slate-400">
             <tr>
               <th className="px-4 py-3 font-medium">Name</th>
+              <th className="px-4 py-3 font-medium">Tier</th>
               <th className="px-4 py-3 font-medium">Members</th>
               <th className="px-4 py-3 font-medium">Keys</th>
               <th className="px-4 py-3 font-medium">Created</th>
@@ -209,13 +277,13 @@ export default function Teams() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
                   Loading…
                 </td>
               </tr>
             ) : teams.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
                   No teams yet.
                 </td>
               </tr>
@@ -223,6 +291,12 @@ export default function Teams() {
               teams.map((t) => (
                 <tr key={t.id} className="border-b border-white/5 last:border-0">
                   <td className="px-4 py-3 text-white">{t.name}</td>
+                  <td className="px-4 py-3 text-slate-300 capitalize">
+                    {t.priority_tier ||
+                      (t.priority_multiplier !== 1
+                        ? `custom ×${t.priority_multiplier}`
+                        : "normal")}
+                  </td>
                   <td className="px-4 py-3 text-slate-300">{t.member_count}</td>
                   <td className="px-4 py-3 text-slate-300">{t.key_count}</td>
                   <td className="px-4 py-3 text-slate-400">

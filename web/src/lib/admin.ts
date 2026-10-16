@@ -18,6 +18,10 @@ export type Team = {
   key_count: number;
   rpm_limit: number | null;
   tpm_limit: number | null;
+  max_parallel_requests: number | null;
+  rate_limit_shadow: boolean;
+  priority_tier: string;
+  priority_multiplier: number;
   created_at: string;
 };
 
@@ -89,6 +93,9 @@ export async function createTeam(input: {
   name: string;
   rpm_limit?: number;
   tpm_limit?: number;
+  max_parallel_requests?: number;
+  rate_limit_shadow?: boolean;
+  priority_tier?: string;
 }): Promise<Team> {
   return asJSON(
     await apiFetch("/api/admin/teams", {
@@ -104,6 +111,9 @@ export async function updateTeam(
     name: string;
     rpm_limit?: number | null;
     tpm_limit?: number | null;
+    max_parallel_requests?: number | null;
+    rate_limit_shadow?: boolean;
+    priority_tier?: string;
   },
 ): Promise<Team> {
   return asJSON(
@@ -130,6 +140,8 @@ export type VirtualKey = {
   upstream_name: string;
   rpm_limit: number | null;
   tpm_limit: number | null;
+  max_parallel_requests: number | null;
+  rate_limit_shadow: boolean;
   created_at: string;
   revoked_at: string | null;
   key?: string;
@@ -166,6 +178,8 @@ export async function createKey(input: {
   upstream_server_id: number;
   rpm_limit?: number;
   tpm_limit?: number;
+  max_parallel_requests?: number;
+  rate_limit_shadow?: boolean;
 }): Promise<VirtualKey> {
   return asJSON(
     await apiFetch("/api/admin/keys", {
@@ -289,13 +303,14 @@ export async function deleteGroupMapping(id: number): Promise<void> {
 
 export type Budget = {
   id: number;
-  owner_type: "team" | "user";
+  owner_type: "team" | "user" | "key";
   owner_id: number;
   owner_name?: string;
   tokens_limit: number;
   period: "monthly" | "daily";
   hard_cap_tokens: number | null;
   priority_multiplier: number;
+  shadow: boolean;
   created_at: string;
   consumed?: number;
   usage_ratio?: number;
@@ -307,12 +322,13 @@ export async function listBudgets(): Promise<Budget[]> {
 }
 
 export async function createBudget(input: {
-  owner_type: "team" | "user";
+  owner_type: "team" | "user" | "key";
   owner_id: number;
   tokens_limit: number;
   period: "monthly" | "daily";
   hard_cap_tokens?: number;
   priority_multiplier?: number;
+  shadow?: boolean;
 }): Promise<Budget> {
   return asJSON(
     await apiFetch("/api/admin/budgets", {
