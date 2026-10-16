@@ -112,6 +112,12 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	mux.Handle("POST /api/admin/redteam/runs/{id}/cancel", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.cancelRedteamRun)))))
 	mux.Handle("POST /api/admin/redteam/findings/{id}/policy", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.redteamFindingPolicy)))))
 
+	// v3 M5: NL policy compilation + behavioral specs — feature `nl_policies`.
+	mux.Handle("POST /api/admin/policies/compile", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("nl_policies", http.HandlerFunc(s.compileNLPolicy)))))
+	mux.Handle("GET /api/admin/behavioral-specs", s.requireAdmin(s.requireFeature("nl_policies", http.HandlerFunc(s.listBehavioralSpecs))))
+	mux.Handle("POST /api/admin/behavioral-specs", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("nl_policies", http.HandlerFunc(s.upsertBehavioralSpec)))))
+	mux.Handle("PATCH /api/admin/behavioral-specs/{id}", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("nl_policies", http.HandlerFunc(s.updateBehavioralSpec)))))
+
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
 	mux.HandleFunc("POST /api/invitations/{token}/redeem", s.redeemInvitation)

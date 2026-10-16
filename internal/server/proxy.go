@@ -163,6 +163,19 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 3b2b. Behavioral specifications (v3 M5): per key/team limits —
+	// max_tokens_per_request (413) and allowed-hours window (403). A key
+	// spec wins over its team's. Runs after the model allowlist, before the
+	// guardrail inspection, so a spec rejection never burns rate-limit or
+	// queue budget. Without the `nl_policies` feature specs are not enforced.
+	if s.cachedLicenseStatus().HasFeature("nl_policies") {
+		if status, kind, msg, reject := s.behavioralSpecCheck(r.Context(), keyID, teamID, reqBody); reject {
+			audit.addVerdict(guardrails.VerdictBlock, []string{kind})
+			writeJSON(w, status, map[string]string{"error": msg})
+			return
+		}
+	}
+
 	// 3b3. Request guardrails (v2): inspect the body against the policies
 	// resolved for this key/team/upstream. Block rejects before the request
 	// burns any rate-limit or queue budget; mask rewrites the body (and the

@@ -429,9 +429,11 @@ func TestIntegrationRedteamCancel(t *testing.T) {
 	}
 	close(release)
 
-	// The cancel endpoint flips the status immediately; the in-flight wave
-	// (4 attacks) finishes after release and the runner finalizes. Wait for
-	// the count to settle at exactly 4 — the queued attacks are never
+	// The cancel endpoint flips the status immediately; the runner stops
+	// dispatching and finalizes (risk_score is set) once the in-flight
+	// attacks finish after release. Cancel may win the dispatch race, so
+	// the processed count is anywhere from 1 (only the first attack was
+	// in flight) to 4 (the whole first wave); the queued attacks are never
 	// dispatched.
 	deadline := time.Now().Add(15 * time.Second)
 	var final map[string]any
@@ -439,19 +441,19 @@ func TestIntegrationRedteamCancel(t *testing.T) {
 		resp = doJSON(t, client, baseURL, "GET", fmt.Sprintf("/api/admin/redteam/runs/%d", runID), nil)
 		final = map[string]any{}
 		decodeRespJSON(t, resp, &final)
-		if final["attack_count"].(float64) == 4 {
+		if final["risk_score"] != nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("attack_count never settled at 4: %+v", final)
+			t.Fatalf("run never finalized after cancel: %+v", final)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if final["status"] != "cancelled" {
 		t.Errorf("final status = %v, want cancelled", final["status"])
 	}
-	if final["attack_count"].(float64) != 4 {
-		t.Errorf("attack_count = %v, want 4 (the in-flight wave; the rest never dispatched)", final["attack_count"])
+	if ac := int(final["attack_count"].(float64)); ac < 1 || ac > 4 {
+		t.Errorf("attack_count = %d, want between 1 and 4 (in-flight wave; the rest never dispatched)", ac)
 	}
 
 	// Cancelling again is a conflict (no longer running).
