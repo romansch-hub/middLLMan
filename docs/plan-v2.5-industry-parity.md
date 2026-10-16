@@ -94,13 +94,14 @@ Pangea recipes direction; guardrails doc implication 9) and NER-based PII
 
 ## Milestone E — Enterprise QoS differentiators (v3 gates)
 
-Pre-staged so Milestones A–D build toward them, but license-gated.
+Pre-staged so Milestones A–D build toward them, license-gated.
+**Shipped 2026-10-15 (all three gates).**
 
 | # | Improvement | Industry reference | License flag | Effort |
 |---|---|---|---|---|
-| E1 | **Reserved minimum share per owner** — a floor whales cannot crowd out; a reservation term in `computeWeight` alongside fair-share decay | SLURM QOS/partition shares; QoS rec 9 | `qos_reservations` | L |
-| E2 | **Upstream-spend budget** — per-upstream (optionally per-model) token budget for what the *platform* may spend; distinct from per-tenant budgets | Agent Router QuotaPolicy; QoS rec 10 | `upstream_budgets` | M |
-| E3 | **Priority-tier management** — admin assigns a named tier at team creation (**OSS**; writes `priority_multiplier` on the team's budget row). Enterprise adds custom tier definitions, reserved slots, and tier-change audit. Definitions and semantics below. **OSS assignment shipped 2026-10-16**: the Teams form's tier select (critical ×10 / high ×2 / normal ×1 / low ×0.5) upserts `priority_multiplier` on the team's budget row with `tokens_limit = 0` (unlimited — the row carries only the tier); `computeOwnerWeight` applies the multiplier to full priority for unlimited rows. Editing a team with a custom multiplier (set via Budgets) preserves it | Portkey/Kong pricing tiers; SLURM QOS | `tier_management` (custom tiers, reserved slots, audit — assignment itself is OSS) | M |
+| E1 | **Reserved minimum share per owner** — a floor whales cannot crowd out; a reservation term in `computeWeight` alongside fair-share decay. **Shipped 2026-10-15**: `budgets.reserved_share` (migration `000008`), an additive floor term in `computeWeight` (`w = base×multiplier + reservedShare`), set via the Budgets API (`reserved_share` field, 402 without the license) and enforced on the proxy weight path only with `qos_reservations` licensed (`computeOwnerWeight` takes `reservationsEnabled`) | SLURM QOS/partition shares; QoS rec 9 | `qos_reservations` | L |
+| E2 | **Upstream-spend budget** — per-upstream (optionally per-model) token budget for what the *platform* may spend; distinct from per-tenant budgets. **Shipped 2026-10-15**: `upstream_budgets` table + CRUD (`GET/POST /api/admin/upstream-budgets`, `DELETE /api/admin/upstream-budgets/{id}`, operator writes) in `internal/server/upstream_budgets.go`; a per-model row wins over the all-models row; enforced in the proxy after the per-tenant hard cap and **before** the queue-bypass branch (the spend cap applies even on bypass), failing open on DB error, with the standard 429 + `Retry-After` + `X-RateLimit-*` header set | Agent Router QuotaPolicy; QoS rec 10 | `upstream_budgets` | M |
+| E3 | **Priority-tier management** — admin assigns a named tier at team creation (**OSS**; writes `priority_multiplier` on the team's budget row). Enterprise adds custom tier definitions, reserved slots, and tier-change audit. Definitions and semantics below. **OSS assignment shipped 2026-10-16**; **gated half shipped 2026-10-15**: `priority_tiers` CRUD + `GET /api/admin/priority-tiers/audit` (operator writes) in `internal/server/tiers.go`; the Teams API accepts custom tier names when licensed (`resolveTeamTier`); the assigned tier name is stored on the budget row (`budgets.priority_tier`, migration `000009`) so the API reports it exactly; a tier's `reserved_slots` materialize into the E1 `reserved_share` (`reserved_slots / max_concurrent_requests` over the upstreams serving the team's keys), re-resolved when a key is created (`refreshTeamReservedShare`); tier changes write `tier_change_audit` rows. Tier definition edits apply at the next assignment — multipliers are materialized, not referenced | Portkey/Kong pricing tiers; SLURM QOS | `tier_management` (custom tiers, reserved slots, audit — assignment itself is OSS) | M |
 
 ### Priority tier definitions (E3)
 
@@ -126,21 +127,25 @@ Semantics (decided 2026-10-15 with the product owner):
    guarantee a low-tier request eventually gets served. Anti-starvation is a
    feature, not a bug.
 
-Storage: the tier is the `priority_multiplier` on the team's budget row — no
-schema change. Keys inherit their team's tier; a per-key override rides B3.
+Storage: the tier is the `priority_multiplier` on the team's budget row — plus
+the tier *name* (`budgets.priority_tier`, migration `000009`) so custom tiers
+report exactly and reserved slots can be re-resolved when the team's keys
+change. Keys inherit their team's tier; a per-key override rides B3.
 The UI surface is the tier select on the Teams form (see
 `docs/plan-ui.md`). **Shipped 2026-10-16 (OSS half)**: `createTeam`/`updateTeam`
 accept `priority_tier` and upsert the multiplier via `applyTeamTier`
 (`teams.go`); the Teams API reports `priority_tier`/`priority_multiplier`
 (read back through the budget row, so a custom multiplier shows as `""`/custom).
-The gated half (custom tier definitions, reserved slots, tier-change audit)
-remains v3.
+**Shipped 2026-10-15 (gated half)**: custom tier definitions (`priority_tiers`
+CRUD), reserved slots (materialized into `reserved_share` at assignment and
+re-resolved on key creation), and tier-change audit (`tier_change_audit`).
 
 License flags follow the `docs/plan-v3-enterprise.md` convention
 (`cmd/licensor` already issues arbitrary feature lists). Migration numbering:
 v2 guardrails = `000006_guardrails.sql`, this plan's B/D migration =
 `000007_qos_parity.sql`, v3 enterprise = `000008_enterprise.sql`
-(`docs/plan-v3-enterprise.md`).
+(pre-stages the E1/E2/E3 tables), `000009_qos_tier_name.sql` (E3: the tier
+name on the budget row), per `docs/plan-v3-enterprise.md`.
 
 ## Industry-standard conformance map
 
@@ -154,8 +159,8 @@ v2 guardrails = `000006_guardrails.sql`, this plan's B/D migration =
 | Queue-instead-of-reject | Kong throttling "waiting room" | Fair-share queue (stronger: weighted, not just delayed) | Keep; A1 makes it actually fair; A3 makes it visible |
 | SLURM-style fair-share (deprioritize, never exclude) | SLURM multifactor priority | `computeWeight` with live aging (A1, shipped) | — |
 | Shadow mode for policy rollout | Agent Router QuotaPolicy | `shadow` on budgets + `rate_limit_shadow` on keys/teams, log-based (D1, shipped) | Usage & QoS surfacing deferred to v2 `audit_events` |
-| Reserved minimums / tiers | SLURM QOS; Portkey/Kong pricing tiers | Built-in tier assignment shipped (Teams form → `priority_multiplier` on the team's budget row); reserved slots + custom tier definitions gated | E3 (gated half), E1 |
-| Platform-side upstream-spend budget | Agent Router QuotaPolicy | None | E2 |
+| Reserved minimums / tiers | SLURM QOS; Portkey/Kong pricing tiers | Built-in tier assignment shipped (Teams form → `priority_multiplier` on the team's budget row); reserved minimum shares (`reserved_share` floor term), custom tier definitions, reserved slots, and tier-change audit shipped, license-gated (E1, E3) | — |
+| Platform-side upstream-spend budget | Agent Router QuotaPolicy | Per-upstream (optionally per-model) spend budget, enforced before the queue and on bypass, license-gated (E2) | — |
 | Toxicity guardrail | Every guardrail vendor | Rule set omits it | C1 |
 | In-process, no-sidecar guardrails | middLLMan v2 plan (validated by market) | Planned | C3 (as scoped) |
 
@@ -168,7 +173,7 @@ A1 (aging fix) → A2 (rejection semantics) → A3 (per-owner visibility)
   → D1 (shadow mode)                              [shipped 2026-10-16, all OSS]
   → E3 OSS half (tier select on Teams)            [shipped 2026-10-16]
 C1–C3                        [folds into the v2 guardrails milestones]
-E1–E3 (gated halves)          [v3 enterprise gates, built after v2]
+E1–E3 (gated halves)          [shipped 2026-10-15, v3 enterprise gates]
 ```
 
 A1–A5 make the queue correct and observable before new
@@ -199,6 +204,16 @@ D1 rides the same policy machinery. E-items are deliberately last: they depend o
 - A critical-tier team's queued request is dispatched before a normal-tier
   team's queued request when a slot frees, and a low-tier request is
   eventually served (E3).
+- An owner with `reserved_share` r over 2× its budget keeps weight
+  ≈ 0.1 + r — above an unreserved owner at the same decay (E1, asserted via
+  `X-middLLMan-Weight` and the budgets API).
+- Once an upstream's period consumption reaches its spend budget, requests
+  to that upstream get 429 + `Retry-After` + `X-RateLimit-*`, a per-model
+  budget row wins over the all-models row, and the cap holds on queue bypass
+  (E2).
+- A custom tier definition is assignable to a team, reported back by name,
+  audited on change, cannot be deleted while in use, and its reserved slots
+  raise the team's `reserved_share` when a key is created (E3).
 
 ## Non-goals for v2.5
 
@@ -230,10 +245,12 @@ D1 rides the same policy machinery. E-items are deliberately last: they depend o
    form; team budget rows on the Budgets page.
 3. **Queue-timeout status**: resolved to 503 + `Retry-After` (Decisions);
    flag if any client SDK in the wild expects 429 there.
-4. **Reserved-minimum semantics** (E1): reservation as a share of
-   `max_concurrent_requests`, or as a token-rate floor? Recommendation:
-   share of concurrency slots; token floors interact badly with fair-share
-   decay. Decide during E1 design.
+4. **Reserved-minimum semantics** (E1, resolved 2026-10-15): a share of
+   concurrency slots. A tier's `reserved_slots` materialize into
+   `budgets.reserved_share = reserved_slots / max_concurrent_requests` over
+   the upstreams serving the team's keys (re-resolved when keys are created),
+   and `computeWeight` applies the share as an additive floor term. Token-rate
+   floors were rejected: they interact badly with fair-share decay.
 
 ## Sources
 

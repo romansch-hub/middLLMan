@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -205,6 +206,15 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
+	}
+
+	// v2.5 E3: a new key changes the upstream concurrency set the team's
+	// tier reserved slots resolve against — re-resolve the reserved share on
+	// the team's budget row. Fail-soft: the key is already created.
+	if req.TeamID != nil {
+		if err := refreshTeamReservedShare(r.Context(), s.pool, *req.TeamID); err != nil {
+			log.Printf("qos: refresh team reserved share for team %d: %v", *req.TeamID, err)
+		}
 	}
 
 	k, err := s.getKey(r.Context(), id)

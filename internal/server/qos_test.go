@@ -31,7 +31,7 @@ func TestComputeWeight(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := computeWeight(tt.ratio, tt.multiplier, tt.queueWait)
+			w := computeWeight(tt.ratio, tt.multiplier, tt.queueWait, 0)
 			if w < tt.minWant-0.001 || w > tt.maxWant+0.001 {
 				t.Errorf("computeWeight(%v, %v, %v) = %v, want [%v, %v]",
 					tt.ratio, tt.multiplier, tt.queueWait, w, tt.minWant, tt.maxWant)
@@ -40,11 +40,40 @@ func TestComputeWeight(t *testing.T) {
 	}
 }
 
+// TestComputeWeightReservation pins the v2.5 E1 reserved minimum share: an
+// additive floor term on top of the fair-share decay, so an over-budget
+// owner with a reservation is not crowded out below owners without one.
+func TestComputeWeightReservation(t *testing.T) {
+	tests := []struct {
+		name      string
+		ratio     float64
+		mult      float64
+		queueWait time.Duration
+		reserved  float64
+		want      float64
+	}{
+		{"no reservation unchanged", 2.0, 1.0, 0, 0, 0.1},
+		{"reservation lifts the floor", 2.0, 1.0, 0, 0.5, 0.6},
+		{"reservation on top of multiplier", 0.3, 0.5, 0, 0.2, 0.7},
+		{"reservation with aging", 2.0, 1.0, 10 * time.Minute, 0.5, 0.6 + 0.5},
+		{"reservation saturates at full share", 0.0, 1.0, 0, 1.0, 2.0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := computeWeight(tt.ratio, tt.mult, tt.queueWait, tt.reserved)
+			if math.Abs(w-tt.want) > 0.001 {
+				t.Errorf("computeWeight(%v, %v, %v, %v) = %v, want %v",
+					tt.ratio, tt.mult, tt.queueWait, tt.reserved, w, tt.want)
+			}
+		})
+	}
+}
+
 func TestComputeWeightMonotonic(t *testing.T) {
 	// Weight should decrease as ratio increases (ignoring aging).
-	prev := computeWeight(0.0, 1.0, 0)
+	prev := computeWeight(0.0, 1.0, 0, 0)
 	for ratio := 0.1; ratio <= 3.0; ratio += 0.1 {
-		w := computeWeight(ratio, 1.0, 0)
+		w := computeWeight(ratio, 1.0, 0, 0)
 		if w > prev+0.001 {
 			t.Errorf("weight increased at ratio %.1f: %.4f > %.4f", ratio, w, prev)
 		}
@@ -54,7 +83,7 @@ func TestComputeWeightMonotonic(t *testing.T) {
 
 func TestComputeWeightFloor(t *testing.T) {
 	// Weight should never go below 0.1 (before aging).
-	w := computeWeight(100.0, 1.0, 0)
+	w := computeWeight(100.0, 1.0, 0, 0)
 	if w < 0.099 {
 		t.Errorf("weight below floor: %v", w)
 	}

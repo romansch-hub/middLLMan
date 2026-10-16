@@ -23,8 +23,10 @@ import (
 //	0.5 < ratio ≤ 1.0 → linear decay 1.0 → 0.5
 //	ratio > 1.0 → linear decay 0.5 → 0.1 (floor at ratio 2.0)
 //	priority_multiplier scales the weight
+//	reservedShare (v2.5 E1) is an additive floor term: a reserved minimum
+//	share whales cannot crowd out, on top of the fair-share decay
 //	aging: +0 to +0.5 based on queue wait (up to 10 minutes)
-func computeWeight(usageRatio float64, priorityMultiplier float64, queueWait time.Duration) float64 {
+func computeWeight(usageRatio float64, priorityMultiplier float64, queueWait time.Duration, reservedShare float64) float64 {
 	var base float64
 	switch {
 	case usageRatio <= 0.5:
@@ -40,7 +42,7 @@ func computeWeight(usageRatio float64, priorityMultiplier float64, queueWait tim
 		}
 		base = 0.5 - 0.4*t
 	}
-	w := base * priorityMultiplier
+	w := base*priorityMultiplier + reservedShare
 
 	w += agingBonus(queueWait)
 
@@ -166,14 +168,14 @@ type upstreamDispatcher struct {
 
 // qosManager manages dispatchers for all upstream servers.
 type qosManager struct {
-	pool       *pgxpool.Pool
-	mu         sync.Mutex
+	pool        *pgxpool.Pool
+	mu          sync.Mutex
 	dispatchers map[int64]*upstreamDispatcher
 }
 
 func newQoSManager(pool *pgxpool.Pool) *qosManager {
 	return &qosManager{
-		pool:       pool,
+		pool:        pool,
 		dispatchers: make(map[int64]*upstreamDispatcher),
 	}
 }
@@ -510,6 +512,16 @@ func periodStart(period string, now time.Time) time.Time {
 	return time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 }
 
+// periodReset returns the time the current budget period ends (when the
+// consumption counters reset).
+func periodReset(period string, now time.Time) time.Time {
+	reset := periodStart(period, now)
+	if period == "daily" {
+		return reset.Add(24 * time.Hour)
+	}
+	return reset.AddDate(0, 1, 0)
+}
+
 // getConsumption returns total tokens consumed by an owner in the current
 // period. Key-scope budgets (v2.5 B3) read consumption via virtual_key_id
 // (indexed); team/user budgets via (owner_type, owner_id).
@@ -541,11 +553,12 @@ func getBudget(ctx context.Context, pool *pgxpool.Pool, ownerType string, ownerI
 	var b budget
 	err := pool.QueryRow(ctx,
 		`SELECT id, owner_type, owner_id, tokens_limit, period, hard_cap_tokens,
-		        priority_multiplier, shadow, created_at
+		        priority_multiplier, shadow, reserved_share, priority_tier, created_at
 		 FROM budgets WHERE owner_type = $1 AND owner_id = $2`,
 		ownerType, ownerID,
 	).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
-		&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow, &b.CreatedAt)
+		&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow, &b.ReservedShare,
+		&b.PriorityTier, &b.CreatedAt)
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
@@ -582,6 +595,12 @@ type budget struct {
 	Period             string  `json:"period"`
 	HardCapTokens      *int64  `json:"hard_cap_tokens"`
 	PriorityMultiplier float64 `json:"priority_multiplier"`
+	// ReservedShare is the v2.5 E1 reserved minimum share (gated
+	// `qos_reservations`): an additive floor term in the fair-share weight.
+	ReservedShare float64 `json:"reserved_share"`
+	// PriorityTier is the v2.5 E3 tier name assigned via the Teams API
+	// (NULL when the row carries only a custom multiplier).
+	PriorityTier *string `json:"priority_tier"`
 	// Shadow is the v2.5 D1 shadow flag: a would-be rejection is logged,
 	// the request is allowed.
 	Shadow        bool      `json:"shadow"`
@@ -620,12 +639,7 @@ func checkHardCap(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerTyp
 	}
 	// Retry-After: seconds until the period resets.
 	now := time.Now()
-	reset := periodStart(b.Period, now)
-	if b.Period == "daily" {
-		reset = reset.Add(24 * time.Hour)
-	} else {
-		reset = reset.AddDate(0, 1, 0)
-	}
+	reset := periodReset(b.Period, now)
 	return &hardCapRejection{
 		Limit:         *b.HardCapTokens,
 		Remaining:     0,
@@ -638,16 +652,22 @@ func checkHardCap(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerTyp
 // computeOwnerWeight calculates the current fair-share weight for an owner
 // (v2.5 B3: the key's budget wins, the team's is the fallback). A budget with
 // tokens_limit = 0 is "unlimited" — the row exists to carry the priority
-// tier (E3), so the multiplier scales full priority.
-func computeOwnerWeight(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerType string, ownerID int64, queueWait time.Duration) float64 {
+// tier (E3), so the multiplier scales full priority. reservationsEnabled
+// (v2.5 E1, license `qos_reservations`) adds the row's reserved_share as a
+// floor term; without the license the reservation is ignored.
+func computeOwnerWeight(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerType string, ownerID int64, queueWait time.Duration, reservationsEnabled bool) float64 {
 	b, err := resolveBudget(ctx, pool, keyID, ownerType, ownerID)
 	if err != nil || b == nil {
 		return 1.0 // no budget = full priority
 	}
+	reserved := 0.0
+	if reservationsEnabled {
+		reserved = b.ReservedShare
+	}
 	if b.TokensLimit <= 0 {
 		// Unlimited budget carrying only a tier: the multiplier scales full
 		// priority (same floor as computeWeight).
-		w := b.PriorityMultiplier
+		w := b.PriorityMultiplier + reserved
 		if w < 0.01 {
 			w = 0.01
 		}
@@ -658,7 +678,7 @@ func computeOwnerWeight(ctx context.Context, pool *pgxpool.Pool, keyID int64, ow
 		return 1.0
 	}
 	ratio := float64(consumed) / float64(b.TokensLimit)
-	return computeWeight(ratio, b.PriorityMultiplier, queueWait)
+	return computeWeight(ratio, b.PriorityMultiplier, queueWait, reserved)
 }
 
 // ── QoS status (for dashboard) ───────────────────────────────────────

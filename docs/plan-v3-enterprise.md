@@ -259,6 +259,10 @@ Invariants:
 - `intent`: `GET /api/admin/intent/baselines` — fingerprints per owner; `GET /api/admin/intent/anomalies?owner=…&kind=…&from=…&to=…`
 - `alerts`: `GET/POST /api/admin/alert-channels`, `PATCH/DELETE /api/admin/alert-channels/:id`, `POST /api/admin/alert-channels/:id/test`
 - `compliance`: `POST /api/admin/compliance/reports` — generate (framework, period); `GET /api/admin/compliance/reports`, `GET /api/admin/compliance/reports/:id` — JSON; `GET /api/admin/compliance/reports/:id/export?format=csv|html`
+- v2.5 E (shipped 2026-10-15, documented in `docs/plan-v2.5-industry-parity.md`):
+  `qos_reservations` gates the `reserved_share` field on `POST /api/admin/budgets`;
+  `upstream_budgets` gates `GET/POST /api/admin/upstream-budgets`, `DELETE /api/admin/upstream-budgets/:id`;
+  `tier_management` gates `GET/POST /api/admin/priority-tiers`, `PATCH/DELETE /api/admin/priority-tiers/:id`, `GET /api/admin/priority-tiers/audit`
 
 Proxy-path additions (license-gated, cheap):
 

@@ -11,9 +11,11 @@ import (
 
 // listBudgets returns all budgets with consumption stats.
 func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
+	reservationsEnabled := s.loadLicenseStatus().HasFeature("qos_reservations")
 	rows, err := s.pool.Query(r.Context(),
 		`SELECT b.id, b.owner_type, b.owner_id, b.tokens_limit, b.period,
-		        b.hard_cap_tokens, b.priority_multiplier, b.shadow, b.created_at,
+		        b.hard_cap_tokens, b.priority_multiplier, b.shadow,
+		        b.reserved_share, b.priority_tier, b.created_at,
 		        t.name, u.email, k.label
 		 FROM budgets b
 		 LEFT JOIN teams t ON b.owner_type = 'team' AND t.id = b.owner_id
@@ -31,7 +33,8 @@ func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 		var b budget
 		var teamName, userEmail, keyLabel *string
 		if err := rows.Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
-			&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow, &b.CreatedAt,
+			&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow,
+			&b.ReservedShare, &b.PriorityTier, &b.CreatedAt,
 			&teamName, &userEmail, &keyLabel); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
@@ -50,7 +53,7 @@ func (s *Server) listBudgets(w http.ResponseWriter, r *http.Request) {
 		if b.TokensLimit > 0 {
 			b.UsageRatio = float64(consumed) / float64(b.TokensLimit)
 		}
-		b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, 0, b.OwnerType, b.OwnerID, 0)
+		b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, 0, b.OwnerType, b.OwnerID, 0, reservationsEnabled)
 		budgets = append(budgets, b)
 	}
 	if err := rows.Err(); err != nil {
@@ -69,6 +72,9 @@ type createBudgetRequest struct {
 	Period             string   `json:"period"` // "monthly" or "daily"
 	HardCapTokens      *int64   `json:"hard_cap_tokens"`
 	PriorityMultiplier *float64 `json:"priority_multiplier"`
+	// ReservedShare is the v2.5 E1 reserved minimum share (license
+	// `qos_reservations`): an additive floor term in the fair-share weight.
+	ReservedShare *float64 `json:"reserved_share"`
 	// Shadow is the v2.5 D1 shadow flag: would-be rejections are logged,
 	// the request is allowed.
 	Shadow bool `json:"shadow"`
@@ -102,6 +108,23 @@ func (s *Server) createBudget(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// v2.5 E1: a reserved minimum share is an enterprise feature.
+	reservedShare := 0.0
+	if req.ReservedShare != nil {
+		if !s.loadLicenseStatus().HasFeature("qos_reservations") {
+			writeJSON(w, http.StatusPaymentRequired, map[string]string{
+				"error":   "reserved shares require an enterprise license",
+				"feature": "qos_reservations",
+			})
+			return
+		}
+		if *req.ReservedShare < 0 || *req.ReservedShare > 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reserved_share must be between 0 and 1"})
+			return
+		}
+		reservedShare = *req.ReservedShare
+	}
+
 	// Verify owner exists.
 	table := "teams"
 	switch req.OwnerType {
@@ -121,19 +144,21 @@ func (s *Server) createBudget(w http.ResponseWriter, r *http.Request) {
 
 	var b budget
 	err = s.pool.QueryRow(r.Context(),
-		`INSERT INTO budgets (owner_type, owner_id, tokens_limit, period, hard_cap_tokens, priority_multiplier, shadow)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`INSERT INTO budgets (owner_type, owner_id, tokens_limit, period, hard_cap_tokens, priority_multiplier, reserved_share, shadow)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		 ON CONFLICT (owner_type, owner_id) DO UPDATE SET
 		   tokens_limit = EXCLUDED.tokens_limit,
 		   period = EXCLUDED.period,
 		   hard_cap_tokens = EXCLUDED.hard_cap_tokens,
 		   priority_multiplier = EXCLUDED.priority_multiplier,
-		   shadow = EXCLUDED.shadow
+		   reserved_share = EXCLUDED.reserved_share,
+		   shadow = EXCLUDED.shadow,
+		   priority_tier = NULL
 		 RETURNING id, owner_type, owner_id, tokens_limit, period, hard_cap_tokens,
-		           priority_multiplier, shadow, created_at`,
-		req.OwnerType, req.OwnerID, req.TokensLimit, req.Period, req.HardCapTokens, multiplier, req.Shadow,
+		           priority_multiplier, shadow, reserved_share, priority_tier, created_at`,
+		req.OwnerType, req.OwnerID, req.TokensLimit, req.Period, req.HardCapTokens, multiplier, reservedShare, req.Shadow,
 	).Scan(&b.ID, &b.OwnerType, &b.OwnerID, &b.TokensLimit, &b.Period,
-		&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow, &b.CreatedAt)
+		&b.HardCapTokens, &b.PriorityMultiplier, &b.Shadow, &b.ReservedShare, &b.PriorityTier, &b.CreatedAt)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
@@ -145,7 +170,8 @@ func (s *Server) createBudget(w http.ResponseWriter, r *http.Request) {
 	if b.TokensLimit > 0 {
 		b.UsageRatio = float64(consumed) / float64(b.TokensLimit)
 	}
-	b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, 0, b.OwnerType, b.OwnerID, 0)
+	b.CurrentWeight = computeOwnerWeight(r.Context(), s.pool, 0, b.OwnerType, b.OwnerID, 0,
+		s.loadLicenseStatus().HasFeature("qos_reservations"))
 
 	writeJSON(w, http.StatusCreated, b)
 }

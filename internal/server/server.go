@@ -77,6 +77,19 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	mux.Handle("GET /api/admin/usage", s.requireAdmin(http.HandlerFunc(s.usageStats)))
 	mux.Handle("GET /api/admin/qos", s.requireAdmin(http.HandlerFunc(s.qosDashboard)))
 
+	// v2.5 E2: upstream-spend budgets — feature `upstream_budgets`.
+	mux.Handle("GET /api/admin/upstream-budgets", s.requireAdmin(s.requireFeature("upstream_budgets", http.HandlerFunc(s.listUpstreamBudgets))))
+	mux.Handle("POST /api/admin/upstream-budgets", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("upstream_budgets", http.HandlerFunc(s.createUpstreamBudget)))))
+	mux.Handle("DELETE /api/admin/upstream-budgets/{id}", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("upstream_budgets", http.HandlerFunc(s.deleteUpstreamBudget)))))
+
+	// v2.5 E3: priority-tier management + tier-change audit — feature
+	// `tier_management`.
+	mux.Handle("GET /api/admin/priority-tiers", s.requireAdmin(s.requireFeature("tier_management", http.HandlerFunc(s.listPriorityTiers))))
+	mux.Handle("POST /api/admin/priority-tiers", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("tier_management", http.HandlerFunc(s.createPriorityTier)))))
+	mux.Handle("PATCH /api/admin/priority-tiers/{id}", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("tier_management", http.HandlerFunc(s.updatePriorityTier)))))
+	mux.Handle("DELETE /api/admin/priority-tiers/{id}", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("tier_management", http.HandlerFunc(s.deletePriorityTier)))))
+	mux.Handle("GET /api/admin/priority-tiers/audit", s.requireAdmin(s.requireFeature("tier_management", http.HandlerFunc(s.listTierChangeAudit))))
+
 	// Guardrails policies/rules + audit log (v2, docs/plan-v2-guardrails.md).
 	mux.Handle("GET /api/admin/guardrails/policies", s.requireAdmin(http.HandlerFunc(s.listGuardrailPolicies)))
 	mux.Handle("POST /api/admin/guardrails/policies", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.createGuardrailPolicy))))

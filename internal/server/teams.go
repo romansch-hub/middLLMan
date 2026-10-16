@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -55,6 +56,8 @@ const teamColumns = `t.id, t.name,
 	t.rpm_limit, t.tpm_limit, t.max_parallel_requests, t.rate_limit_shadow,
 	COALESCE((SELECT b.priority_multiplier FROM budgets b
 	          WHERE b.owner_type = 'team' AND b.owner_id = t.id), 1.0),
+	(SELECT b.priority_tier FROM budgets b
+	 WHERE b.owner_type = 'team' AND b.owner_id = t.id),
 	t.model_allowlist, t.created_at`
 
 // validateRateLimits rejects negative rate limits (v2.5 B1); NULL = no limit.
@@ -88,31 +91,90 @@ func tierForMultiplier(m float64) string {
 	return ""
 }
 
-// resolveTeamTier validates an optional tier name and returns its multiplier.
-// tierSet is false when no tier was provided (leave the existing tier alone).
-func resolveTeamTier(tier string) (mult float64, tierSet bool, err error) {
+// resolveTierName reports the team's tier name: the stored name when the tier
+// was assigned via the Teams API (v2.5 E3), else the built-in name matching
+// the multiplier, else "" (custom multiplier set via the Budgets API).
+func resolveTierName(stored *string, multiplier float64) string {
+	if stored != nil && *stored != "" {
+		return *stored
+	}
+	return tierForMultiplier(multiplier)
+}
+
+// resolveTeamTier validates an optional tier name and returns its multiplier
+// and reserved slots. tierSet is false when no tier was provided (leave the
+// existing tier alone). With allowCustom (license `tier_management`) custom
+// tier definitions from the priority_tiers table are also accepted.
+func resolveTeamTier(ctx context.Context, pool *pgxpool.Pool, tier string, allowCustom bool) (mult float64, reservedSlots int, tierSet bool, err error) {
 	tier = strings.TrimSpace(tier)
 	if tier == "" {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
-	mult, ok := priorityTiers[tier]
-	if !ok {
-		return 0, false, errInvalidTier
+	if m, ok := priorityTiers[tier]; ok {
+		return m, 0, true, nil
 	}
-	return mult, true, nil
+	if allowCustom {
+		var m float64
+		var slots int
+		err := pool.QueryRow(ctx,
+			`SELECT multiplier, reserved_slots FROM priority_tiers WHERE name = $1`, tier,
+		).Scan(&m, &slots)
+		if err == nil {
+			return m, slots, true, nil
+		}
+		if err != pgx.ErrNoRows {
+			return 0, 0, false, err
+		}
+		return 0, 0, false, errors.New("priority_tier must be one of: critical, high, normal, low, or a custom tier")
+	}
+	return 0, 0, false, errInvalidTier
 }
 
 // applyTeamTier upserts the team's budget row so it carries the tier's
-// priority_multiplier (v2.5 E3). tokens_limit = 0 = unlimited: the row
-// exists only to carry the tier, and computeOwnerWeight applies the
-// multiplier to full priority.
-func applyTeamTier(ctx context.Context, pool *pgxpool.Pool, teamID int64, multiplier float64) error {
-	_, err := pool.Exec(ctx,
-		`INSERT INTO budgets (owner_type, owner_id, tokens_limit, period, priority_multiplier)
-		 VALUES ('team', $1, 0, 'monthly', $2)
-		 ON CONFLICT (owner_type, owner_id) DO UPDATE SET priority_multiplier = EXCLUDED.priority_multiplier`,
-		teamID, multiplier)
-	return err
+// priority_multiplier, tier name, and reserved share (v2.5 E3). tokens_limit
+// = 0 = unlimited: the row exists only to carry the tier, and
+// computeOwnerWeight applies the multiplier to full priority. The reserved
+// share is the tier's reserved_slots resolved against the concurrency of the
+// upstreams serving the team's keys (E1; 0 when the tier has no reserved
+// slots or the team has no keys on a limited upstream yet). With audit
+// (license `tier_management`) a multiplier change is recorded in
+// tier_change_audit.
+func applyTeamTier(ctx context.Context, pool *pgxpool.Pool, teamID int64, tierName string, multiplier float64, reservedSlots int, audit bool, changedBy int64) error {
+	share, err := reservedShareForSlots(ctx, pool, teamID, reservedSlots)
+	if err != nil {
+		return err
+	}
+	// Read the old multiplier for the tier-change audit row.
+	var oldMult *float64
+	if err := pool.QueryRow(ctx,
+		`SELECT priority_multiplier FROM budgets WHERE owner_type = 'team' AND owner_id = $1`, teamID,
+	).Scan(&oldMult); err != nil && err != pgx.ErrNoRows {
+		return err
+	}
+	_, err = pool.Exec(ctx,
+		`INSERT INTO budgets (owner_type, owner_id, tokens_limit, period, priority_multiplier, priority_tier, reserved_share)
+		 VALUES ('team', $1, 0, 'monthly', $2, $3, $4)
+		 ON CONFLICT (owner_type, owner_id) DO UPDATE SET
+		   priority_multiplier = EXCLUDED.priority_multiplier,
+		   priority_tier = EXCLUDED.priority_tier,
+		   reserved_share = EXCLUDED.reserved_share`,
+		teamID, multiplier, tierName, share)
+	if err != nil {
+		return err
+	}
+	if audit && (oldMult == nil || *oldMult != multiplier) {
+		var by any
+		if changedBy != 0 {
+			by = changedBy
+		}
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO tier_change_audit (team_id, old_multiplier, new_multiplier, changed_by)
+			 VALUES ($1, $2, $3, $4)`,
+			teamID, oldMult, multiplier, by); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
@@ -126,13 +188,14 @@ func (s *Server) listTeams(w http.ResponseWriter, r *http.Request) {
 	teams := []team{}
 	for rows.Next() {
 		var t team
+		var tierName *string
 		if err := rows.Scan(&t.ID, &t.Name, &t.MemberCount, &t.KeyCount,
 			&t.RpmLimit, &t.TpmLimit, &t.MaxParallelRequests, &t.RateLimitShadow,
-			&t.PriorityMultiplier, &t.ModelAllowlist, &t.CreatedAt); err != nil {
+			&t.PriorityMultiplier, &tierName, &t.ModelAllowlist, &t.CreatedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
-		t.PriorityTier = tierForMultiplier(t.PriorityMultiplier)
+		t.PriorityTier = resolveTierName(tierName, t.PriorityMultiplier)
 		teams = append(teams, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -160,7 +223,10 @@ func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max_parallel_requests must be non-negative"})
 		return
 	}
-	tierMult, tierSet, err := resolveTeamTier(req.PriorityTier)
+	// v2.5 E3: custom tier definitions require the `tier_management` license.
+	tierMgmt := s.loadLicenseStatus().HasFeature("tier_management")
+	tierName := strings.TrimSpace(req.PriorityTier)
+	tierMult, tierSlots, tierSet, err := resolveTeamTier(r.Context(), s.pool, tierName, tierMgmt)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -177,10 +243,11 @@ func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
-	// v2.5 E3: a tier assignment writes priority_multiplier on the team's
-	// budget row.
+	// v2.5 E3: a tier assignment writes priority_multiplier, the tier name,
+	// and the reserved share on the team's budget row.
 	if tierSet {
-		if err := applyTeamTier(r.Context(), s.pool, id, tierMult); err != nil {
+		changedBy, _ := r.Context().Value(adminIDKey).(int64)
+		if err := applyTeamTier(r.Context(), s.pool, id, tierName, tierMult, tierSlots, tierMgmt, changedBy); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
@@ -215,7 +282,10 @@ func (s *Server) updateTeam(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max_parallel_requests must be non-negative"})
 		return
 	}
-	tierMult, tierSet, err := resolveTeamTier(req.PriorityTier)
+	// v2.5 E3: custom tier definitions require the `tier_management` license.
+	tierMgmt := s.loadLicenseStatus().HasFeature("tier_management")
+	tierName := strings.TrimSpace(req.PriorityTier)
+	tierMult, tierSlots, tierSet, err := resolveTeamTier(r.Context(), s.pool, tierName, tierMgmt)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -236,10 +306,12 @@ func (s *Server) updateTeam(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "team not found"})
 		return
 	}
-	// v2.5 E3: a tier assignment writes priority_multiplier on the team's
-	// budget row (leaving tokens_limit and any hard cap untouched).
+	// v2.5 E3: a tier assignment writes priority_multiplier, the tier name,
+	// and the reserved share on the team's budget row (leaving tokens_limit
+	// and any hard cap untouched).
 	if tierSet {
-		if err := applyTeamTier(r.Context(), s.pool, id, tierMult); err != nil {
+		changedBy, _ := r.Context().Value(adminIDKey).(int64)
+		if err := applyTeamTier(r.Context(), s.pool, id, tierName, tierMult, tierSlots, tierMgmt, changedBy); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
@@ -274,14 +346,15 @@ func (s *Server) deleteTeam(w http.ResponseWriter, r *http.Request) {
 // getTeam loads one team with its member and key counts.
 func (s *Server) getTeam(ctx context.Context, id int64) (*team, error) {
 	var t team
+	var tierName *string
 	err := s.pool.QueryRow(ctx,
 		`SELECT `+teamColumns+` FROM teams t WHERE t.id = $1`, id,
 	).Scan(&t.ID, &t.Name, &t.MemberCount, &t.KeyCount,
 		&t.RpmLimit, &t.TpmLimit, &t.MaxParallelRequests, &t.RateLimitShadow,
-		&t.PriorityMultiplier, &t.ModelAllowlist, &t.CreatedAt)
+		&t.PriorityMultiplier, &tierName, &t.ModelAllowlist, &t.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
-	t.PriorityTier = tierForMultiplier(t.PriorityMultiplier)
+	t.PriorityTier = resolveTierName(tierName, t.PriorityMultiplier)
 	return &t, nil
 }

@@ -282,6 +282,17 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 3f2. Upstream-spend budget (v2.5 E2, license `upstream_budgets`): a
+	// platform-side cap on what may be spent on this upstream (optionally
+	// per model) — distinct from per-tenant budgets. Applies even on queue
+	// bypass; fails open on a DB error.
+	if s.cachedLicenseStatus().HasFeature("upstream_budgets") {
+		if rej, err := checkUpstreamBudget(r.Context(), s.pool, upstreamID, model); err == nil && rej != nil {
+			writeLimitRejection(w, rej.Limit, rej.Remaining, rej.ResetUnix, rej.RetryAfterSec, "upstream spend budget exceeded")
+			return
+		}
+	}
+
 	if dispatcher.bypass {
 		// Queue bypass: forward directly (rate limits still applied above).
 		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope, model, gr)
@@ -290,8 +301,11 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 
 	// Compute the static fair-share weight and enqueue. The dispatcher
 	// adds the aging bonus dynamically while the request waits, so
-	// long-queued requests gain priority over fresher arrivals.
-	weight := computeOwnerWeight(r.Context(), s.pool, keyID, ownerType, ownerID, 0)
+	// long-queued requests gain priority over fresher arrivals. The reserved
+	// minimum share (v2.5 E1) is a floor term — enforced only with the
+	// `qos_reservations` license.
+	weight := computeOwnerWeight(r.Context(), s.pool, keyID, ownerType, ownerID, 0,
+		s.cachedLicenseStatus().HasFeature("qos_reservations"))
 
 	// The delivery closure sets the queue headers from the dispatcher's
 	// goroutine: setting them from this handler would race the dispatcher
