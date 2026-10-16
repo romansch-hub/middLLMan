@@ -46,7 +46,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Look up the key, its upstream, owner info, and decrypt the upstream API key.
+	// 2. Look up the key, its upstream, owner info, rate-limit settings,
+	// and decrypt the upstream API key.
 	var (
 		baseURL         string
 		apiKeyEncrypted *string
@@ -54,16 +55,23 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		ownerType       string
 		ownerID         int64
 		upstreamID      int64
+		keyRPM          *int64
+		keyTPM          *int64
+		teamRPM         *int64
+		teamTPM         *int64
 	)
 	err := s.pool.QueryRow(r.Context(),
 		`SELECT u.base_url, u.api_key_encrypted, k.id,
 		        CASE WHEN k.team_id IS NOT NULL THEN 'team' ELSE 'user' END,
-		        COALESCE(k.team_id, k.user_id), k.upstream_server_id
+		        COALESCE(k.team_id, k.user_id), k.upstream_server_id,
+		        k.rpm_limit, k.tpm_limit, t.rpm_limit, t.tpm_limit
 		 FROM virtual_keys k
 		 JOIN upstream_servers u ON u.id = k.upstream_server_id
+		 LEFT JOIN teams t ON t.id = k.team_id
 		 WHERE k.key_hash = $1 AND k.revoked_at IS NULL`,
 		hashKey(key),
-	).Scan(&baseURL, &apiKeyEncrypted, &keyID, &ownerType, &ownerID, &upstreamID)
+	).Scan(&baseURL, &apiKeyEncrypted, &keyID, &ownerType, &ownerID, &upstreamID,
+		&keyRPM, &keyTPM, &teamRPM, &teamTPM)
 	if err == pgx.ErrNoRows {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or revoked key"})
 		return
@@ -83,16 +91,38 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 3b. QoS: hard-cap check, then queue through the dispatcher.
+	// 3b. Read the request body once, up front: the rate-limit admission
+	// check needs the prompt-token estimate (and the v2 guardrail stage
+	// will inspect/rewrite the body before forwarding).
+	var reqBody []byte
+	if r.Body != nil {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
+			return
+		}
+		r.Body.Close()
+		reqBody = body
+	}
+	promptEstimate := estimatePromptTokens(reqBody)
+
+	// 3c. Rate limits (v2.5 B1): TPM primary, RPM secondary — key first,
+	// team fallback. Runs before the hard cap and the QoS queue so abusive
+	// traffic never burns a fair-share slot.
+	teamID := int64(0)
+	if ownerType == "team" {
+		teamID = ownerID
+	}
+	rpmScope, rpmLimit, tpmScope, tpmLimit := resolveRateLimits(keyID, teamID, keyRPM, keyTPM, teamRPM, teamTPM)
+	if rej := s.ratelimits.admit(rpmScope, rpmLimit, tpmScope, tpmLimit, promptEstimate, time.Now()); rej != nil {
+		writeLimitRejection(w, rej.Limit, rej.Remaining, rej.ResetUnix, rej.RetryAfterSec,
+			fmt.Sprintf("rate limit exceeded (%s)", rej.Kind))
+		return
+	}
+
+	// 3d. QoS: hard-cap check, then queue through the dispatcher.
 	if rej, err := checkHardCap(r.Context(), s.pool, ownerType, ownerID); err == nil && rej != nil {
-		// Standard rate-limit rejection semantics (Kong/LiteLLM convention).
-		w.Header().Set("Retry-After", strconv.Itoa(rej.RetryAfterSec))
-		w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(rej.Limit, 10))
-		w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(rej.Remaining, 10))
-		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(rej.ResetUnix, 10))
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{
-			"error": "hard budget cap exceeded",
-		})
+		writeLimitRejection(w, rej.Limit, rej.Remaining, rej.ResetUnix, rej.RetryAfterSec, "hard budget cap exceeded")
 		return
 	}
 
@@ -103,8 +133,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if dispatcher.bypass {
-		// Queue bypass: forward directly.
-		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID)
+		// Queue bypass: forward directly (rate limits still applied above).
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, tpmScope)
 		return
 	}
 
@@ -121,7 +151,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	proxyForward := func(q *queuedRequest) {
 		w.Header().Set("X-middLLMan-Queue-Position", fmt.Sprintf("%d", dispatcher.position(q)))
 		w.Header().Set("X-middLLMan-Weight", fmt.Sprintf("%.4f", weight))
-		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID)
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, tpmScope)
 	}
 
 	queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, proxyForward)
@@ -169,19 +199,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 
 // forwardToUpstream executes the actual upstream request with metering.
 // This is called either directly (queue bypass) or by the QoS dispatcher.
-func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseURL, apiKey string, keyID int64, ownerType string, ownerID, upstreamID int64) {
-	// 4. Read the request body (needed for prompt token estimation and
-	// to forward to the upstream).
-	var reqBody []byte
-	if r.Body != nil {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read request body"})
-			return
-		}
-		r.Body.Close()
-		reqBody = body
-	}
+// reqBody is the pre-read request body; tpmScope is the rate-limit bucket
+// the admission reserved prompt tokens in ("" when no TPM limit applies).
+func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseURL, apiKey string, keyID int64, ownerType string, ownerID, upstreamID int64, reqBody []byte, tpmScope string) {
+	// 4. Prompt-token estimate (from the pre-read body).
 	promptEstimate := estimatePromptTokens(reqBody)
 
 	// 5. Build the upstream URL: base_url + original path + query.
@@ -235,6 +256,7 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 		parser.flush()
 		usage := parser.result(promptEstimate)
 		recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, usage)
+		s.ratelimits.adjustTokens(tpmScope, usage.Total()-promptEstimate, time.Now())
 	} else {
 		// Non-streaming: buffer, parse usage, record, forward.
 		body, err := io.ReadAll(resp.Body)
@@ -253,8 +275,19 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 			usage.CompletionTokens = int64(len(body)/4 + 1)
 		}
 		recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, usage)
+		s.ratelimits.adjustTokens(tpmScope, usage.Total()-promptEstimate, time.Now())
 		w.Write(body)
 	}
+}
+
+// writeLimitRejection writes a 429 with the standard rate-limit header set
+// (Kong/LiteLLM convention): Retry-After + X-RateLimit-Limit/Remaining/Reset.
+func writeLimitRejection(w http.ResponseWriter, limit, remaining, resetUnix int64, retryAfterSec int, msg string) {
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+	w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(limit, 10))
+	w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(remaining, 10))
+	w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetUnix, 10))
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": msg})
 }
 
 // bearerToken extracts the token from an "Authorization: Bearer <token>" header.

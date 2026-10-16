@@ -26,6 +26,8 @@ type virtualKey struct {
 	UserEmail        *string    `json:"user_email"`
 	UpstreamServerID int64      `json:"upstream_server_id"`
 	UpstreamName     string     `json:"upstream_name"`
+	RpmLimit         *int64     `json:"rpm_limit"`
+	TpmLimit         *int64     `json:"tpm_limit"`
 	CreatedAt        time.Time  `json:"created_at"`
 	RevokedAt        *time.Time `json:"revoked_at"`
 	// Key holds the plaintext key; populated only on creation.
@@ -37,10 +39,12 @@ type createKeyRequest struct {
 	TeamID           *int64 `json:"team_id"`
 	UserID           *int64 `json:"user_id"`
 	UpstreamServerID int64  `json:"upstream_server_id"`
+	RPM              *int64 `json:"rpm_limit"`
+	TPM              *int64 `json:"tpm_limit"`
 }
 
 const keyColumns = `k.id, k.label, k.team_id, t.name, k.user_id, usr.email,
-	k.upstream_server_id, u.name, k.created_at, k.revoked_at`
+	k.upstream_server_id, u.name, k.rpm_limit, k.tpm_limit, k.created_at, k.revoked_at`
 
 const keyJoins = `FROM virtual_keys k
 	LEFT JOIN teams t ON t.id = k.team_id
@@ -61,7 +65,7 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 		var k virtualKey
 		if err := rows.Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
 			&k.UserID, &k.UserEmail, &k.UpstreamServerID, &k.UpstreamName,
-			&k.CreatedAt, &k.RevokedAt); err != nil {
+			&k.RpmLimit, &k.TpmLimit, &k.CreatedAt, &k.RevokedAt); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
@@ -90,6 +94,12 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	// Exactly one of team_id / user_id must be set.
 	if (req.TeamID == nil) == (req.UserID == nil) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "exactly one of team_id or user_id is required"})
+		return
+	}
+
+	// Rate limits (v2.5 B1): optional, non-negative; NULL = no limit.
+	if (req.RPM != nil && *req.RPM < 0) || (req.TPM != nil && *req.TPM < 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "rate limits must be non-negative"})
 		return
 	}
 
@@ -154,9 +164,9 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 
 	var id int64
 	err = s.pool.QueryRow(r.Context(),
-		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id, user_id)
-		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		encrypted, keyHash, label, req.UpstreamServerID, req.TeamID, req.UserID,
+		`INSERT INTO virtual_keys (key_encrypted, key_hash, label, upstream_server_id, team_id, user_id, rpm_limit, tpm_limit)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+		encrypted, keyHash, label, req.UpstreamServerID, req.TeamID, req.UserID, req.RPM, req.TPM,
 	).Scan(&id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -204,7 +214,7 @@ func (s *Server) getKey(ctx context.Context, id int64) (*virtualKey, error) {
 		`SELECT `+keyColumns+` `+keyJoins+` WHERE k.id = $1`, id,
 	).Scan(&k.ID, &k.Label, &k.TeamID, &k.TeamName,
 		&k.UserID, &k.UserEmail, &k.UpstreamServerID, &k.UpstreamName,
-		&k.CreatedAt, &k.RevokedAt)
+		&k.RpmLimit, &k.TpmLimit, &k.CreatedAt, &k.RevokedAt)
 	if err != nil {
 		return nil, err
 	}

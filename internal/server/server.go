@@ -15,7 +15,7 @@ import (
 
 // New builds the root HTTP handler.
 func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
-	s := &Server{pool: pool, cfg: cfg, qos: newQoSManager(pool)}
+	s := &Server{pool: pool, cfg: cfg, qos: newQoSManager(pool), ratelimits: newRateLimiter()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", health)
 	mux.HandleFunc("POST /api/admin/login", s.adminLogin)
@@ -79,9 +79,10 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 
 // Server carries shared dependencies for HTTP handlers.
 type Server struct {
-	pool *pgxpool.Pool
-	cfg  config.Config
-	qos  *qosManager
+	pool       *pgxpool.Pool
+	cfg        config.Config
+	qos        *qosManager
+	ratelimits *rateLimiter
 }
 
 func health(w http.ResponseWriter, r *http.Request) {

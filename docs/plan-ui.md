@@ -38,7 +38,8 @@ Settings         Invitations · SSO · License · Admins (RBAC, v3)
 | Version | Feature | UI surface | Gate |
 |---|---|---|---|
 | v2.5 A3 | Per-owner queue visibility | Usage & QoS card section | OSS — shipped |
-| v2.5 B1–B3 | Per-key TPM/RPM, concurrency caps, per-key budgets | `LimitsEditor` on Keys / Teams / Budgets | OSS |
+| v2.5 B1 (shipped) | Per-key TPM/RPM | Optional RPM/TPM fields on the Keys and Teams forms | OSS |
+| v2.5 B2–B3 | Concurrency caps, per-key budgets | `LimitsEditor` rework on Keys / Teams / Budgets | OSS |
 | v2.5 C1 | Toxicity rule type | Policy rule form, via kinds catalog | OSS |
 | v2.5 D1 | Shadow mode on budgets/limits | Toggle + `ShadowBadge` on editors; would-be rejections in Usage & QoS | OSS |
 | v2.5 E3 | Priority tier assignment | Tier select on the Teams form + tier column (built-in tiers) | OSS |
@@ -93,12 +94,13 @@ tier definitions are gated).
 UI lands with each milestone — no big-bang pass:
 
 1. **v2.5 A** — done (A3 per-owner section shipped with milestone A).
-2. **v2.5 B** — `LimitsEditor` rework of Keys / Teams / Budgets.
-3. **v2 first UI milestone** — Security nav section + four pages; the nav
+2. **v2.5 B1** — done (RPM/TPM fields shipped on the Keys and Teams forms).
+3. **v2.5 B2/B3** — `LimitsEditor` rework of Keys / Teams / Budgets.
+4. **v2 first UI milestone** — Security nav section + four pages; the nav
    restructure happens here, once.
-4. **v2.5 C** — free (kinds catalog drives the rule form).
-5. **v2.5 D** — shadow toggles on the same editors.
-6. **v3 milestone 1** — `EnterpriseGate` + Admins/RBAC page; every later v3
+5. **v2.5 C** — free (kinds catalog drives the rule form).
+6. **v2.5 D** — shadow toggles on the same editors.
+7. **v3 milestone 1** — `EnterpriseGate` + Admins/RBAC page; every later v3
    page inherits the gating for free.
 
 ## Open questions

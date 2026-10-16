@@ -61,11 +61,11 @@ queue path (both were latent in v1's dispatcher).
 ## Milestone B — Per-key rate limiting: "how fast" next to "how much" (v1.x, OSS)
 
 Closes the deliberate v1 gap. Budgets answer "how much"; these answer "how
-fast" and "how many at once".
+fast" and "how many at once". B1 shipped 2026-10-16; B2/B3 pending.
 
 | # | Improvement | Industry reference | Where | Effort |
 |---|---|---|---|---|
-| B1 | **Per-key TPM/RPM buckets — TPM primary, RPM secondary (see Decisions).** Sliding-window tokens-per-minute as the main limiter (tokens = GPU work) and requests-per-minute as an anti-flood guard (requests = overhead). Reject with 429 + `Retry-After` + `X-RateLimit-*`. Admission uses token estimates; exact tokens charged post-response. Key first, team fallback | LiteLLM `rpm_limit`/`tpm_limit` + ITPM/OTPM; Portkey per-minute token limits; Higress `ai-token-rate-limit`; Kong AI Rate Limiting Advanced; QoS rec 2 | New `internal/server/ratelimit.go` + pre-queue check in `proxy.go` next to `checkHardCap` | M |
+| B1 | **Per-key TPM/RPM buckets — TPM primary, RPM secondary (see Decisions).** Sliding-window tokens-per-minute as the main limiter (tokens = GPU work) and requests-per-minute as an anti-flood guard (requests = overhead). Reject with 429 + `Retry-After` + `X-RateLimit-*`. Admission uses token estimates; exact tokens charged post-response. Key first, team fallback | LiteLLM `rpm_limit`/`tpm_limit` + ITPM/OTPM; Portkey per-minute token limits; Higress `ai-token-rate-limit`; Kong AI Rate Limiting Advanced; QoS rec 2 | `internal/server/ratelimit.go` (in-memory sliding-window limiter; admission reserves the prompt estimate, the exact charge lands post-response via `adjustTokens`), admission check in `proxy.go` before the hard cap (request-body read moved ahead of admission — the same move v2 milestone 6 planned), `rpm_limit`/`tpm_limit` columns on keys/teams via migration `000007_qos_parity.sql`, API fields on Keys/Teams, form fields on the Keys/Teams pages | M |
 | B2 | **Per-key concurrency caps** (`max_parallel_requests` analog): count in-flight requests per owner in the dispatcher; over cap → 429 + `Retry-After` | LiteLLM `max_parallel_requests`; QoS rec 4 | `internal/server/qos.go` (in-flight map by owner), `proxy.go` admission | M |
 | B3 | **Per-key budgets with team fallback.** `budgets.owner_type` gains `'key'`; key row wins over the team row (mirror of the v2 policy scope precedence) | LiteLLM per-key `max_budget`; Bifrost per-virtual-key budgets; QoS rec 5 | `internal/server/budgets.go`, `qos.go` `getBudget`, migration `000007_qos_parity.sql` (alters the `budgets.owner_type` CHECK to add `'key'`; the same migration carries the B1 limit settings and D1 `shadow` columns), UI field on Keys | M |
 
@@ -210,10 +210,11 @@ D1 rides the same policy machinery. E-items are deliberately last: they depend o
 
 ## Open questions
 
-1. **TPM admission accuracy**: the ~4 chars/token estimate can misjudge by
-   2× on code-heavy prompts. Accept estimate-at-admission + exact-charge, or
-   parse the body at admission? Recommendation: estimate (cheap, no body read
-   before the v2 body-read move lands); revisit when v2 lands.
+1. **TPM admission accuracy** (resolved for B1): the ~4 chars/token estimate
+   can misjudge by 2× on code-heavy prompts. B1 accepts estimate-at-admission
+   + exact-charge — which required moving the request-body read ahead of the
+   admission check (the same move v2 milestone 6 planned), so the estimate
+   costs nothing. Revisit if estimates prove too coarse in practice.
 2. **Per-team aggregate limits**: should a team's *sum* across keys also be
    capped (LiteLLM does team-level too)? Recommendation: yes, as a fallback
    row (B1/B3 mechanism already supports it); decide UI surface later.

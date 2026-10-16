@@ -16,6 +16,8 @@ export type Team = {
   name: string;
   member_count: number;
   key_count: number;
+  rpm_limit: number | null;
+  tpm_limit: number | null;
   created_at: string;
 };
 
@@ -83,20 +85,31 @@ export async function listTeams(): Promise<Team[]> {
   return asJSON(await apiFetch("/api/admin/teams"));
 }
 
-export async function createTeam(name: string): Promise<Team> {
+export async function createTeam(input: {
+  name: string;
+  rpm_limit?: number;
+  tpm_limit?: number;
+}): Promise<Team> {
   return asJSON(
     await apiFetch("/api/admin/teams", {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(input),
     }),
   );
 }
 
-export async function renameTeam(id: number, name: string): Promise<Team> {
+export async function updateTeam(
+  id: number,
+  input: {
+    name: string;
+    rpm_limit?: number | null;
+    tpm_limit?: number | null;
+  },
+): Promise<Team> {
   return asJSON(
     await apiFetch(`/api/admin/teams/${id}`, {
       method: "PATCH",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(input),
     }),
   );
 }
@@ -115,6 +128,8 @@ export type VirtualKey = {
   user_email: string | null;
   upstream_server_id: number;
   upstream_name: string;
+  rpm_limit: number | null;
+  tpm_limit: number | null;
   created_at: string;
   revoked_at: string | null;
   key?: string;
@@ -149,6 +164,8 @@ export async function createKey(input: {
   team_id?: number;
   user_id?: number;
   upstream_server_id: number;
+  rpm_limit?: number;
+  tpm_limit?: number;
 }): Promise<VirtualKey> {
   return asJSON(
     await apiFetch("/api/admin/keys", {

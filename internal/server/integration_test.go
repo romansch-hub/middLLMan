@@ -1132,3 +1132,155 @@ func TestIntegrationQoSRejectionSemantics(t *testing.T) {
 		t.Errorf("X-RateLimit-Reset = %q, want a unix time in the future", resetStr)
 	}
 }
+
+// TestIntegrationPerKeyRateLimits proves v2.5 milestone B1: per-key TPM/RPM
+// admission with team fallback. A key over its TPM gets 429 + Retry-After +
+// X-RateLimit-*, a same-team key without its own limit is unaffected, and a
+// team-level TPM limit is a shared bucket across the team's keys.
+func TestIntegrationPerKeyRateLimits(t *testing.T) {
+	upstream := mockUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name":     "rl-upstream",
+		"base_url": upstream.URL,
+	})
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("create upstream: status %d, body %s", resp.StatusCode, body)
+	}
+	var upstreamResp struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &upstreamResp)
+
+	// 96 chars of content → prompt estimate 96/4+1 = 25 tokens. Each mock
+	// response charges exactly 49 tokens, so after one request the TPM
+	// window holds 49 regardless of the estimate.
+	chatBody := `{"model":"test-model","messages":[{"role":"user","content":"` + strings.Repeat("a", 96) + `"}]}`
+	doProxy := func(key string) *http.Response {
+		req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+		if err != nil {
+			t.Fatalf("new proxy request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		r, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("proxy request: %v", err)
+		}
+		return r
+	}
+	i64 := func(v int64) *int64 { return &v }
+	createKey := func(teamID int64, label string, rpm, tpm *int64) string {
+		payload := map[string]any{
+			"label":              label,
+			"team_id":            teamID,
+			"upstream_server_id": upstreamResp.ID,
+		}
+		if rpm != nil {
+			payload["rpm_limit"] = *rpm
+		}
+		if tpm != nil {
+			payload["tpm_limit"] = *tpm
+		}
+		resp := doJSON(t, client, baseURL, "POST", "/api/admin/keys", payload)
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			t.Fatalf("create key %s: status %d, body %s", label, resp.StatusCode, body)
+		}
+		var keyResp struct {
+			Key string `json:"key"`
+		}
+		decodeRespJSON(t, resp, &keyResp)
+		return keyResp.Key
+	}
+
+	// --- Part 1: per-key TPM isolation within a team ---
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "rl-team"})
+	var team1 struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team1)
+	keyA := createKey(team1.ID, "rl-key-a", nil, i64(50))
+	keyB := createKey(team1.ID, "rl-key-b", nil, nil)
+
+	// First request via A: admitted (estimate 25 ≤ 50), exact 49 charged.
+	r1 := doProxy(keyA)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("key A first request: status %d, want 200", r1.StatusCode)
+	}
+	// Second request via A: 49 used + estimate 25 > 50 → 429 + headers.
+	r2 := doProxy(keyA)
+	body2, _ := io.ReadAll(r2.Body)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("key A second request: status %d, want 429, body %s", r2.StatusCode, body2)
+	}
+	if got := r2.Header.Get("X-RateLimit-Limit"); got != "50" {
+		t.Errorf("X-RateLimit-Limit = %q, want 50", got)
+	}
+	if got := r2.Header.Get("X-RateLimit-Remaining"); got != "1" {
+		t.Errorf("X-RateLimit-Remaining = %q, want 1 (50 - 49 used)", got)
+	}
+	if ra := r2.Header.Get("Retry-After"); ra == "" {
+		t.Error("429 should include Retry-After")
+	}
+	if reset := r2.Header.Get("X-RateLimit-Reset"); reset == "" {
+		t.Error("429 should include X-RateLimit-Reset")
+	}
+	// Same-team key B is unaffected (separate bucket).
+	r3 := doProxy(keyB)
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusOK {
+		t.Errorf("key B request: status %d, want 200 (separate bucket)", r3.StatusCode)
+	}
+
+	// --- Part 2: team-level TPM limit is a shared bucket across keys ---
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{
+		"name":      "rl-team-shared",
+		"tpm_limit": 60,
+	})
+	var team2 struct {
+		ID       int64  `json:"id"`
+		TpmLimit *int64 `json:"tpm_limit"`
+	}
+	decodeRespJSON(t, resp, &team2)
+	if team2.TpmLimit == nil || *team2.TpmLimit != 60 {
+		t.Fatalf("team tpm_limit = %v, want 60", team2.TpmLimit)
+	}
+	keyC := createKey(team2.ID, "rl-key-c", nil, nil)
+	keyD := createKey(team2.ID, "rl-key-d", nil, nil)
+
+	r4 := doProxy(keyC)
+	r4.Body.Close()
+	if r4.StatusCode != http.StatusOK {
+		t.Fatalf("key C first request: status %d, want 200", r4.StatusCode)
+	}
+	// Key D shares the team bucket: 49 used + estimate 25 > 60 → 429.
+	r5 := doProxy(keyD)
+	r5.Body.Close()
+	if r5.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("key D request: status %d, want 429 (team bucket shared across keys)", r5.StatusCode)
+	}
+
+	// --- Part 3: per-key RPM — first request passes, immediate second 429 ---
+	keyE := createKey(team1.ID, "rl-key-e", i64(1), nil)
+	r6 := doProxy(keyE)
+	r6.Body.Close()
+	if r6.StatusCode != http.StatusOK {
+		t.Fatalf("key E first request: status %d, want 200", r6.StatusCode)
+	}
+	r7 := doProxy(keyE)
+	body7, _ := io.ReadAll(r7.Body)
+	r7.Body.Close()
+	if r7.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("key E second request: status %d, want 429, body %s", r7.StatusCode, body7)
+	}
+	if got := r7.Header.Get("X-RateLimit-Limit"); got != "1" {
+		t.Errorf("X-RateLimit-Limit = %q, want 1 (rpm)", got)
+	}
+}

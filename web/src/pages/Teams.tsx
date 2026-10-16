@@ -3,7 +3,7 @@ import {
   createTeam,
   deleteTeam,
   listTeams,
-  renameTeam,
+  updateTeam,
   type Team,
 } from "../lib/admin";
 
@@ -29,6 +29,8 @@ export default function Teams() {
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<Team | null>(null);
   const [name, setName] = useState("");
+  const [rpmLimit, setRpmLimit] = useState("");
+  const [tpmLimit, setTpmLimit] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const load = async () => {
@@ -50,12 +52,16 @@ export default function Teams() {
     setShowForm(false);
     setEditing(null);
     setName("");
+    setRpmLimit("");
+    setTpmLimit("");
   };
 
   const startEdit = (t: Team) => {
     setEditing(t);
     setShowForm(true);
     setName(t.name);
+    setRpmLimit(t.rpm_limit != null ? String(t.rpm_limit) : "");
+    setTpmLimit(t.tpm_limit != null ? String(t.tpm_limit) : "");
     setError(null);
   };
 
@@ -64,10 +70,17 @@ export default function Teams() {
     setError(null);
     setSubmitting(true);
     try {
+      const input: {
+        name: string;
+        rpm_limit?: number;
+        tpm_limit?: number;
+      } = { name };
+      if (rpmLimit.trim() !== "") input.rpm_limit = Number(rpmLimit);
+      if (tpmLimit.trim() !== "") input.tpm_limit = Number(tpmLimit);
       if (editing) {
-        await renameTeam(editing.id, name);
+        await updateTeam(editing.id, input);
       } else {
-        await createTeam(name);
+        await createTeam(input);
       }
       resetForm();
       await load();
@@ -126,7 +139,7 @@ export default function Teams() {
           className="mt-6 rounded-xl border border-white/10 bg-white/[0.03] p-6"
         >
           <h2 className="text-sm font-medium text-white">
-            {editing ? `Rename team "${editing.name}"` : "New team"}
+            {editing ? `Edit team "${editing.name}"` : "New team"}
           </h2>
           <label className="mt-4 block text-sm text-slate-400">
             Name
@@ -139,6 +152,30 @@ export default function Teams() {
               className={inputClass}
             />
           </label>
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <label className="block text-sm text-slate-400">
+              RPM limit (optional)
+              <input
+                type="number"
+                min={0}
+                placeholder="unlimited"
+                value={rpmLimit}
+                onChange={(e) => setRpmLimit(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="block text-sm text-slate-400">
+              TPM limit (optional)
+              <input
+                type="number"
+                min={0}
+                placeholder="unlimited"
+                value={tpmLimit}
+                onChange={(e) => setTpmLimit(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+          </div>
           <div className="mt-6 flex gap-3">
             <button type="submit" disabled={submitting} className={buttonClass}>
               {submitting

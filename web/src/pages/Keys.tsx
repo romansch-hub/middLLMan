@@ -40,6 +40,8 @@ export default function Keys() {
   const [teamID, setTeamID] = useState<string>("");
   const [userID, setUserID] = useState<string>("");
   const [providerID, setProviderID] = useState<string>("");
+  const [rpmLimit, setRpmLimit] = useState("");
+  const [tpmLimit, setTpmLimit] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   // After creation, show the plaintext key once.
@@ -77,6 +79,8 @@ export default function Keys() {
     setTeamID("");
     setUserID("");
     setProviderID("");
+    setRpmLimit("");
+    setTpmLimit("");
   };
 
   const onSubmit = async (e: FormEvent) => {
@@ -89,6 +93,8 @@ export default function Keys() {
         team_id?: number;
         user_id?: number;
         upstream_server_id: number;
+        rpm_limit?: number;
+        tpm_limit?: number;
       } = {
         label,
         upstream_server_id: Number(providerID),
@@ -98,6 +104,8 @@ export default function Keys() {
       } else {
         input.user_id = Number(userID);
       }
+      if (rpmLimit.trim() !== "") input.rpm_limit = Number(rpmLimit);
+      if (tpmLimit.trim() !== "") input.tpm_limit = Number(tpmLimit);
       const created = await createKey(input);
       setCreatedKey(created);
       setCopied(false);
@@ -282,6 +290,28 @@ export default function Keys() {
                   </option>
                 ))}
               </select>
+            </label>
+            <label className="block text-sm text-slate-400">
+              RPM limit (optional)
+              <input
+                type="number"
+                min={0}
+                placeholder="unlimited"
+                value={rpmLimit}
+                onChange={(e) => setRpmLimit(e.target.value)}
+                className={inputClass}
+              />
+            </label>
+            <label className="block text-sm text-slate-400">
+              TPM limit (optional)
+              <input
+                type="number"
+                min={0}
+                placeholder="unlimited"
+                value={tpmLimit}
+                onChange={(e) => setTpmLimit(e.target.value)}
+                className={inputClass}
+              />
             </label>
           </div>
           {scope === "user" && (
