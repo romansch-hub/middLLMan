@@ -256,7 +256,7 @@ Invariants:
 - `posture`: `GET /api/admin/posture` — per-upstream checks + 0–100 score; `GET /api/admin/posture/coverage` — OWASP LLM Top 10 → covering policies matrix; `GET /api/admin/posture/gaps`
 - `redteam`: `GET /api/admin/redteam/corpus` — attack catalog (categories, counts); `POST /api/admin/redteam/runs` — start a run (upstream, model, categories, cap); `GET /api/admin/redteam/runs`, `GET /api/admin/redteam/runs/:id` — status + risk score; `GET /api/admin/redteam/runs/:id/findings` — table of attacks with verdicts; `POST /api/admin/redteam/findings/:id/policy` — purple-team: create a guardrail policy from a finding; `POST /api/admin/redteam/runs/:id/cancel`
 - `nl_policies`: `POST /api/admin/policies/compile` — NL text + scope → compiled `guardrail_rules` preview (via judge model); `POST/PATCH /api/admin/behavioral-specs`, `GET /api/admin/behavioral-specs`
-- `intent`: `GET /api/admin/intent/baselines` — fingerprints per owner; `GET /api/admin/intent/anomalies?owner=…&kind=…&from=…&to=…`
+- `intent`: `GET /api/admin/intent/baselines` — fingerprints per owner; `POST /api/admin/intent/baselines/recompute` — force a rebuild; `GET /api/admin/intent/anomalies?owner=…&kind=…&from=…&to=…`
 - `alerts`: `GET/POST /api/admin/alert-channels`, `PATCH/DELETE /api/admin/alert-channels/:id`, `POST /api/admin/alert-channels/:id/test`
 - `compliance`: `POST /api/admin/compliance/reports` — generate (framework, period); `GET /api/admin/compliance/reports`, `GET /api/admin/compliance/reports/:id` — JSON; `GET /api/admin/compliance/reports/:id/export?format=csv|html`
 - v2.5 E (shipped 2026-10-15, documented in `docs/plan-v2.5-industry-parity.md`):
