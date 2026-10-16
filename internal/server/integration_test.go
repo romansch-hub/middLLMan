@@ -39,6 +39,18 @@ func testDBURL(t *testing.T) string {
 // server plus an authenticated HTTP client.
 func setupIntegrationTest(t *testing.T) (*httptest.Server, *http.Client, string) {
 	t.Helper()
+	return setupIntegrationTestWithCfg(t, config.Config{
+		Addr:          ":0",
+		EncryptionKey: make([]byte, 32),
+		AdminUsername: "testadmin",
+		AdminPassword: "testpass123",
+	})
+}
+
+// setupIntegrationTestWithCfg is setupIntegrationTest with a caller-provided
+// config; enterprise tests use it to attach a license.
+func setupIntegrationTestWithCfg(t *testing.T, cfg config.Config) (*httptest.Server, *http.Client, string) {
+	t.Helper()
 	ctx := context.Background()
 	url := testDBURL(t)
 
@@ -58,12 +70,6 @@ func setupIntegrationTest(t *testing.T) (*httptest.Server, *http.Client, string)
 		t.Fatalf("bootstrap admin: %v", err)
 	}
 
-	cfg := config.Config{
-		Addr:          ":0",
-		EncryptionKey: make([]byte, 32),
-		AdminUsername: "testadmin",
-		AdminPassword: "testpass123",
-	}
 	handler := New(pool, cfg)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -101,7 +107,11 @@ func wipeTestDB(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 		TRUNCATE TABLE usage_events, budgets, team_group_mappings, oidc_settings,
 		             invitations, virtual_keys, sessions, users, teams,
 		             upstream_servers, admins, schema_migrations,
-		             guardrail_policies, guardrail_rules, audit_events
+		             guardrail_policies, guardrail_rules, audit_events,
+		             redteam_runs, redteam_findings, behavioral_baselines,
+		             anomaly_events, alert_channels, behavioral_specs,
+		             compliance_reports, upstream_budgets, priority_tiers,
+		             tier_change_audit
 		CASCADE`)
 	if err != nil {
 		// Tables may not exist yet on first run; that's fine.

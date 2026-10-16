@@ -75,11 +75,12 @@ func (s *Server) adminLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) adminMe(w http.ResponseWriter, r *http.Request) {
 	username, _ := r.Context().Value(adminUsernameKey).(string)
-	writeJSON(w, http.StatusOK, map[string]string{"username": username})
+	role, _ := r.Context().Value(adminRoleKey).(string)
+	writeJSON(w, http.StatusOK, map[string]any{"username": username, "role": role})
 }
 
-// requireAdmin authenticates the session cookie and loads the admin username
-// into the request context.
+// requireAdmin authenticates the session cookie and loads the admin's
+// username, ID, and role (v3 RBAC) into the request context.
 func (s *Server) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(sessionCookie)
@@ -92,15 +93,17 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
-		var username string
+		var username, role string
 		err = s.pool.QueryRow(r.Context(),
-			`SELECT username FROM admins WHERE id = $1`, sess.SubjectID,
-		).Scan(&username)
+			`SELECT username, role FROM admins WHERE id = $1`, sess.SubjectID,
+		).Scan(&username, &role)
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
 		ctx := context.WithValue(r.Context(), adminUsernameKey, username)
+		ctx = context.WithValue(ctx, adminIDKey, sess.SubjectID)
+		ctx = context.WithValue(ctx, adminRoleKey, role)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

@@ -1,20 +1,29 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/romansch-hub/middLLMan/internal/config"
+	"github.com/romansch-hub/middLLMan/internal/license"
 	"github.com/romansch-hub/middLLMan/internal/web"
 )
 
 // New builds the root HTTP handler.
 func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
+	return NewServer(pool, cfg)
+}
+
+// NewServer builds the Server (which implements http.Handler). Enterprise
+// background workers are started separately via StartEnterpriseWorkers.
+func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	s := &Server{pool: pool, cfg: cfg, qos: newQoSManager(pool), ratelimits: newRateLimiter(), models: newModelRegistry()}
 	if s.cfg.GuardrailsMaxBodyBytes <= 0 {
 		s.cfg.GuardrailsMaxBodyBytes = config.DefaultGuardrailsMaxBodyBytes
@@ -26,23 +35,23 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.Handle("GET /api/admin/me", s.requireAdmin(http.HandlerFunc(s.adminMe)))
 
 	mux.Handle("GET /api/admin/upstreams", s.requireAdmin(http.HandlerFunc(s.listUpstreams)))
-	mux.Handle("POST /api/admin/upstreams", s.requireAdmin(http.HandlerFunc(s.createUpstream)))
-	mux.Handle("PATCH /api/admin/upstreams/{id}", s.requireAdmin(http.HandlerFunc(s.updateUpstream)))
-	mux.Handle("DELETE /api/admin/upstreams/{id}", s.requireAdmin(http.HandlerFunc(s.deleteUpstream)))
+	mux.Handle("POST /api/admin/upstreams", s.requireAdmin(s.requireRole(roleAdmin, http.HandlerFunc(s.createUpstream))))
+	mux.Handle("PATCH /api/admin/upstreams/{id}", s.requireAdmin(s.requireRole(roleAdmin, http.HandlerFunc(s.updateUpstream))))
+	mux.Handle("DELETE /api/admin/upstreams/{id}", s.requireAdmin(s.requireRole(roleAdmin, http.HandlerFunc(s.deleteUpstream))))
 
 	mux.Handle("GET /api/admin/teams", s.requireAdmin(http.HandlerFunc(s.listTeams)))
-	mux.Handle("POST /api/admin/teams", s.requireAdmin(http.HandlerFunc(s.createTeam)))
-	mux.Handle("PATCH /api/admin/teams/{id}", s.requireAdmin(http.HandlerFunc(s.updateTeam)))
-	mux.Handle("DELETE /api/admin/teams/{id}", s.requireAdmin(http.HandlerFunc(s.deleteTeam)))
+	mux.Handle("POST /api/admin/teams", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.createTeam))))
+	mux.Handle("PATCH /api/admin/teams/{id}", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.updateTeam))))
+	mux.Handle("DELETE /api/admin/teams/{id}", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.deleteTeam))))
 
 	mux.Handle("GET /api/admin/keys", s.requireAdmin(http.HandlerFunc(s.listKeys)))
-	mux.Handle("POST /api/admin/keys", s.requireAdmin(http.HandlerFunc(s.createKey)))
-	mux.Handle("PATCH /api/admin/keys/{id}", s.requireAdmin(http.HandlerFunc(s.updateKey)))
-	mux.Handle("POST /api/admin/keys/{id}/revoke", s.requireAdmin(http.HandlerFunc(s.revokeKey)))
+	mux.Handle("POST /api/admin/keys", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.createKey))))
+	mux.Handle("PATCH /api/admin/keys/{id}", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.updateKey))))
+	mux.Handle("POST /api/admin/keys/{id}/revoke", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.revokeKey))))
 
 	mux.Handle("GET /api/admin/invitations", s.requireAdmin(http.HandlerFunc(s.listInvitations)))
-	mux.Handle("POST /api/admin/invitations", s.requireAdmin(http.HandlerFunc(s.createInvitation)))
-	mux.Handle("DELETE /api/admin/invitations/{id}", s.requireAdmin(http.HandlerFunc(s.deleteInvitation)))
+	mux.Handle("POST /api/admin/invitations", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.createInvitation))))
+	mux.Handle("DELETE /api/admin/invitations/{id}", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.deleteInvitation))))
 
 	mux.Handle("GET /api/admin/users", s.requireAdmin(http.HandlerFunc(s.listUsers)))
 
@@ -50,22 +59,22 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 
 	// Budgets, usage, QoS (admin).
 	mux.Handle("GET /api/admin/budgets", s.requireAdmin(http.HandlerFunc(s.listBudgets)))
-	mux.Handle("POST /api/admin/budgets", s.requireAdmin(http.HandlerFunc(s.createBudget)))
-	mux.Handle("DELETE /api/admin/budgets", s.requireAdmin(http.HandlerFunc(s.deleteBudget)))
+	mux.Handle("POST /api/admin/budgets", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.createBudget))))
+	mux.Handle("DELETE /api/admin/budgets", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.deleteBudget))))
 	mux.Handle("GET /api/admin/usage", s.requireAdmin(http.HandlerFunc(s.usageStats)))
 	mux.Handle("GET /api/admin/qos", s.requireAdmin(http.HandlerFunc(s.qosDashboard)))
 
 	// Guardrails policies/rules + audit log (v2, docs/plan-v2-guardrails.md).
 	mux.Handle("GET /api/admin/guardrails/policies", s.requireAdmin(http.HandlerFunc(s.listGuardrailPolicies)))
-	mux.Handle("POST /api/admin/guardrails/policies", s.requireAdmin(http.HandlerFunc(s.createGuardrailPolicy)))
-	mux.Handle("PATCH /api/admin/guardrails/policies/{id}", s.requireAdmin(http.HandlerFunc(s.updateGuardrailPolicy)))
-	mux.Handle("DELETE /api/admin/guardrails/policies/{id}", s.requireAdmin(http.HandlerFunc(s.deleteGuardrailPolicy)))
+	mux.Handle("POST /api/admin/guardrails/policies", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.createGuardrailPolicy))))
+	mux.Handle("PATCH /api/admin/guardrails/policies/{id}", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.updateGuardrailPolicy))))
+	mux.Handle("DELETE /api/admin/guardrails/policies/{id}", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.deleteGuardrailPolicy))))
 	mux.Handle("GET /api/admin/guardrails/policies/{id}/rules", s.requireAdmin(http.HandlerFunc(s.listGuardrailRules)))
-	mux.Handle("POST /api/admin/guardrails/policies/{id}/rules", s.requireAdmin(http.HandlerFunc(s.createGuardrailRule)))
-	mux.Handle("PATCH /api/admin/guardrails/rules/{id}", s.requireAdmin(http.HandlerFunc(s.updateGuardrailRule)))
-	mux.Handle("DELETE /api/admin/guardrails/rules/{id}", s.requireAdmin(http.HandlerFunc(s.deleteGuardrailRule)))
+	mux.Handle("POST /api/admin/guardrails/policies/{id}/rules", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.createGuardrailRule))))
+	mux.Handle("PATCH /api/admin/guardrails/rules/{id}", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.updateGuardrailRule))))
+	mux.Handle("DELETE /api/admin/guardrails/rules/{id}", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.deleteGuardrailRule))))
 	mux.Handle("GET /api/admin/guardrails/kinds", s.requireAdmin(http.HandlerFunc(s.guardrailKinds)))
-	mux.Handle("POST /api/admin/guardrails/test", s.requireAdmin(http.HandlerFunc(s.testGuardrails)))
+	mux.Handle("POST /api/admin/guardrails/test", s.requireAdmin(s.requireRole(roleOperator, http.HandlerFunc(s.testGuardrails))))
 	mux.Handle("GET /api/admin/audit", s.requireAdmin(http.HandlerFunc(s.listAudit)))
 	mux.Handle("GET /api/admin/audit/export", s.requireAdmin(http.HandlerFunc(s.exportAudit)))
 	mux.Handle("GET /api/admin/audit/summary", s.requireAdmin(http.HandlerFunc(s.auditSummary)))
@@ -73,10 +82,17 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 
 	// Enterprise SSO admin endpoints (gated by license).
 	mux.Handle("GET /api/admin/sso", s.requireAdmin(http.HandlerFunc(s.getSSOSettings)))
-	mux.Handle("PUT /api/admin/sso", s.requireAdmin(s.requireFeature("sso", http.HandlerFunc(s.putSSOSettings))))
+	mux.Handle("PUT /api/admin/sso", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("sso", http.HandlerFunc(s.putSSOSettings)))))
 	mux.Handle("GET /api/admin/sso/group-mappings", s.requireAdmin(http.HandlerFunc(s.listGroupMappings)))
-	mux.Handle("POST /api/admin/sso/group-mappings", s.requireAdmin(s.requireFeature("sso", http.HandlerFunc(s.createGroupMapping))))
-	mux.Handle("DELETE /api/admin/sso/group-mappings/{id}", s.requireAdmin(s.requireFeature("sso", http.HandlerFunc(s.deleteGroupMapping))))
+	mux.Handle("POST /api/admin/sso/group-mappings", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("sso", http.HandlerFunc(s.createGroupMapping)))))
+	mux.Handle("DELETE /api/admin/sso/group-mappings/{id}", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("sso", http.HandlerFunc(s.deleteGroupMapping)))))
+
+	// v3 M1: admin management (RBAC) — feature `admin_roles`, admin role only.
+	mux.Handle("GET /api/admin/admins", s.requireAdmin(s.requireAdminRole(http.HandlerFunc(s.listAdmins))))
+	mux.Handle("POST /api/admin/admins", s.requireAdmin(s.requireAdminRole(http.HandlerFunc(s.createAdmin))))
+	mux.Handle("PATCH /api/admin/admins/{id}", s.requireAdmin(s.requireAdminRole(http.HandlerFunc(s.updateAdmin))))
+	mux.Handle("POST /api/admin/admins/{id}/password", s.requireAdmin(s.requireAdminRole(http.HandlerFunc(s.setAdminPassword))))
+	mux.Handle("DELETE /api/admin/admins/{id}", s.requireAdmin(s.requireAdminRole(http.HandlerFunc(s.deleteAdmin))))
 
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
@@ -94,7 +110,13 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.HandleFunc("/v1/", s.proxy)
 
 	mux.Handle("/", web.Handler())
-	return logging(mux)
+	s.handler = logging(mux)
+	return s
+}
+
+// ServeHTTP implements http.Handler.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handler.ServeHTTP(w, r)
 }
 
 // Server carries shared dependencies for HTTP handlers.
@@ -104,7 +126,42 @@ type Server struct {
 	qos        *qosManager
 	ratelimits *rateLimiter
 	// models is the v2 observed-model registry feeding the model catalog.
-	models *modelRegistry
+	models  *modelRegistry
+	handler http.Handler
+
+	// License status cache (v3, docs/plan-v3-enterprise.md Decisions): the
+	// hot path reads a 60s-TTL cached status; admin APIs re-verify per call
+	// via loadLicenseStatus.
+	licMu       sync.RWMutex
+	licCached   license.Status
+	licCachedAt time.Time
+}
+
+// cachedLicenseStatus returns the license status, cached for 60 seconds.
+// Used by the proxy hot path and background workers (cheap); admin APIs use
+// loadLicenseStatus for a fresh verification.
+func (s *Server) cachedLicenseStatus() license.Status {
+	s.licMu.RLock()
+	if time.Since(s.licCachedAt) < 60*time.Second {
+		st := s.licCached
+		s.licMu.RUnlock()
+		return st
+	}
+	s.licMu.RUnlock()
+	st := s.loadLicenseStatus()
+	s.licMu.Lock()
+	s.licCached = st
+	s.licCachedAt = time.Now()
+	s.licMu.Unlock()
+	return st
+}
+
+// StartEnterpriseWorkers launches the license-gated background workers (v3):
+// the behavioral-baseline recomputer and the alert/SIEM forwarder. Workers
+// no-op while the matching feature flag is not licensed. Wired up in
+// cmd/server/main.go (defined in workers.go).
+func (s *Server) StartEnterpriseWorkers(ctx context.Context) {
+	s.startEnterpriseWorkers(ctx)
 }
 
 func health(w http.ResponseWriter, r *http.Request) {
