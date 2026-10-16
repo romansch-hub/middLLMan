@@ -102,53 +102,69 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Wrap the rest of the proxy logic in a closure so it can be deferred
-	// through the QoS queue.
-	proxyForward := func() {
+	if dispatcher.bypass {
+		// Queue bypass: forward directly.
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID)
+		return
+	}
+
+	// Compute the static fair-share weight and enqueue. The dispatcher
+	// adds the aging bonus dynamically while the request waits, so
+	// long-queued requests gain priority over fresher arrivals.
+	weight := computeOwnerWeight(r.Context(), s.pool, ownerType, ownerID, 0)
+
+	// The delivery closure sets the queue headers from the dispatcher's
+	// goroutine: setting them from this handler would race the dispatcher
+	// (which may already be delivering) and its position updates. It takes
+	// the queued request as a parameter so delivery never races this
+	// goroutine's assignment of it.
+	proxyForward := func(q *queuedRequest) {
+		w.Header().Set("X-middLLMan-Queue-Position", fmt.Sprintf("%d", dispatcher.position(q)))
+		w.Header().Set("X-middLLMan-Weight", fmt.Sprintf("%.4f", weight))
 		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID)
 	}
 
-	if !dispatcher.bypass {
-		// Compute the static fair-share weight and enqueue. The dispatcher
-		// adds the aging bonus dynamically while the request waits, so
-		// long-queued requests gain priority over fresher arrivals.
-		weight := computeOwnerWeight(r.Context(), s.pool, ownerType, ownerID, 0)
-		queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, proxyForward)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
-			return
-		}
+	queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, proxyForward)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
 
-		// Set queue headers while waiting.
-		w.Header().Set("X-middLLMan-Queue-Position", fmt.Sprintf("%d", queued.queuePos))
-		w.Header().Set("X-middLLMan-Weight", fmt.Sprintf("%.4f", weight))
+	// Phase 1: wait in the queue. The queue-wait timeout
+	// (max_queue_wait_seconds) bounds only this phase — once the request
+	// is dispatched, the upstream exchange runs to completion under the
+	// request's own context.
+	var waitCh <-chan time.Time
+	if dispatcher.maxQueueWait > 0 {
+		timer := time.NewTimer(dispatcher.maxQueueWait)
+		defer timer.Stop()
+		waitCh = timer.C
+	}
 
-		// Wait for dispatch or timeout.
-		var waitCh <-chan time.Time
-		if dispatcher.maxQueueWait > 0 {
-			timer := time.NewTimer(dispatcher.maxQueueWait)
-			defer timer.Stop()
-			waitCh = timer.C
-		}
-
+	select {
+	case <-queued.dispatched:
+		// Dispatched — wait for forwardToUpstream to finish.
+		<-queued.done
+	case <-waitCh:
+		// Still queued at the deadline — unless dispatch raced the timer,
+		// in which case the in-flight request must be allowed to proceed.
 		select {
-		case <-queued.done:
-			// Dispatched — forwardToUpstream already ran.
-		case <-waitCh:
+		case <-queued.dispatched:
+			<-queued.done
+		default:
+			// Evict the request so it is never dispatched to a dead
+			// connection (ghost request), then reject.
+			dispatcher.cancel(queued)
 			// 503 + Retry-After: the queue stayed saturated for the whole max
 			// wait; the client should retry shortly. Kept distinct from a 429
 			// "over a limit" rejection.
 			w.Header().Set("Retry-After", strconv.Itoa(queueTimeoutRetryAfterSeconds))
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "queue wait timeout"})
-			return
-		case <-r.Context().Done():
-			return
 		}
-		return
+	case <-r.Context().Done():
+		// Client gone — evict the queued request (ghost request guard).
+		dispatcher.cancel(queued)
 	}
-
-	// Queue bypass: forward directly.
-	proxyForward()
 }
 
 // forwardToUpstream executes the actual upstream request with metering.

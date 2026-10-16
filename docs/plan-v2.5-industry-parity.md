@@ -46,13 +46,17 @@ features the market sells as enterprise tiers for the v3 gates.
 
 ## Milestone A — Fix and productize the QoS core (v1.x, OSS)
 
-The differentiator must work and be visible before it is extended.
+The differentiator must work and be visible before it is extended. A1–A3
+shipped 2026-10-15; A4–A5 are production bug fixes found in review of the
+queue path (both were latent in v1's dispatcher).
 
 | # | Improvement | Industry reference | Where | Effort |
 |---|---|---|---|---|
 | A1 | **Make queue aging anti-starvation (bug fix).** Recompute effective weight while queued (re-weight at pop, or a periodic ticker over the heap) instead of freezing it at enqueue. `proxy.go:104` passes `queueWait = 0`; `queuedRequest.enqueued` already exists | SLURM multifactor priority — age factor (https://slurm.schedmd.com/priority_multifactor.html); QoS rec 1 | `internal/server/qos.go` (`upstreamDispatcher`), `proxy.go:104` | S |
 | A2 | **Standardize rejection semantics.** `X-RateLimit-Limit`/`Remaining`/`Reset` on every 429; `Retry-After` on the queue-wait timeout 503 (`proxy.go:127` currently bare) | Kong `rate-limiting-advanced` header set; LiteLLM 429 + `Retry-After`; QoS rec 3 | `internal/server/proxy.go` (3 rejection sites), `qos.go` `checkHardCap` | S |
 | A3 | **Per-owner queue visibility in the QoS dashboard.** Extend `qosDashboard` beyond per-upstream aggregates to per-owner queue depth, position, wait time. `updatePositions` already computes per-request positions | Agent Router / LiteLLM per-consumer usage state; QoS rec 7 | `internal/server/budgets.go` (`qosDashboard`), `qos.go` per-owner counters | M |
+| A4 | **Evict cancelled queued requests (ghost-request fix).** A request whose client disconnected or whose queue wait expired stayed in the heap: it was dispatched later to a dead ResponseWriter, burned a concurrency slot, and recorded usage for tokens nobody received. `enqueue` now watches the request context; `cancel` evicts immediately; a cancelled request is never delivered | Correctness baseline for any queueing gateway; prerequisite for QoS rec 1 | `internal/server/qos.go` (`cancel`, ctx watcher in `enqueue`, pop-time cancelled check), `proxy.go` (cancel on timeout + disconnect) | S |
+| A5 | **Scope `max_queue_wait_seconds` to the queue wait only.** The wait timer raced the in-flight upstream exchange (`done` closed only after `deliver()` completed), so a slow exchange could draw a 503 written over the live response. The dispatcher now signals `dispatched` at pop time; the timeout bounds only time-in-queue, and dispatch racing the deadline is resolved in favor of the in-flight request | Kong throttling "waiting room" semantics (delay, never kill); QoS rec 3 | `internal/server/qos.go` (`dispatched` channel), `proxy.go` (two-phase wait) | S |
 
 ## Milestone B — Per-key rate limiting: "how fast" next to "how much" (v1.x, OSS)
 
@@ -154,13 +158,14 @@ v2 guardrails = `000006_guardrails.sql`, this plan's B/D migration =
 
 ```
 A1 (aging fix) → A2 (rejection semantics) → A3 (per-owner visibility)
+  → A4 (ghost eviction) → A5 (timeout scope)
   → B1 (RPM/TPM) → B2 (concurrency) → B3 (per-key budgets)
   → D1 (shadow mode)          [v1.x line, all OSS]
 C1–C3                        [folds into the v2 guardrails milestones]
 E1–E3                        [v3 enterprise gates, built after v2]
 ```
 
-A1 and A2 are small and make the queue correct and observable before new
+A1–A5 make the queue correct and observable before new
 limiters land on top of it. B1–B3 are the "per-key QoS" bundle — one
 migration (`000007_qos_parity.sql`), one admission-check site, one UI pass.
 D1 rides the same policy machinery. E-items are deliberately last: they depend on the per-key model
@@ -170,6 +175,11 @@ D1 rides the same policy machinery. E-items are deliberately last: they depend o
 
 - A queued low-weight request's effective weight rises with wait time (A1 —
   observable via `X-middLLMan-Weight` and dashboard wait times).
+- A queued request whose client disconnects (or whose queue wait expires) is
+  evicted: never dispatched to the upstream, no usage recorded (A4 —
+  asserted via the mock upstream's received-channel and `/api/admin/usage`).
+- A dispatched request is never rejected by the queue-wait timeout, however
+  slow the upstream exchange (A5 — the in-flight blocker completes 200).
 - Every rejection carries the full header set (A2, B1, B2 — assertable in
   integration tests with `cmd/mockupstream`).
 - A key over its TPM gets 429 + `Retry-After` while a same-team key under its

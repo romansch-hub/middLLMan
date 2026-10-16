@@ -2,7 +2,9 @@ package server
 
 import (
 	"container/heap"
+	"context"
 	"math"
+	"sync"
 	"testing"
 	"time"
 )
@@ -153,6 +155,172 @@ func TestUpdatePositionsRankBased(t *testing.T) {
 	if high.queuePos != 1 || mid.queuePos != 2 || low.queuePos != 3 {
 		t.Errorf("positions = high:%d mid:%d low:%d, want 1/2/3 (rank by effective weight)",
 			high.queuePos, mid.queuePos, low.queuePos)
+	}
+}
+
+// newTestDispatcher returns a dispatcher with its run loop active.
+func newTestDispatcher(maxConcurrent int) *upstreamDispatcher {
+	d := &upstreamDispatcher{maxConcurrent: maxConcurrent}
+	d.cond = sync.NewCond(&d.mu)
+	go d.run()
+	return d
+}
+
+// TestDispatcherCancelEvictsQueuedRequest proves the ghost-request fix: a
+// cancelled queued request is evicted immediately and its deliver callback
+// never runs, even after a concurrency slot frees up.
+func TestDispatcherCancelEvictsQueuedRequest(t *testing.T) {
+	d := newTestDispatcher(1)
+
+	// Occupy the single slot.
+	blockerRelease := make(chan struct{})
+	blockerIn := make(chan struct{}, 1)
+	req1, err := d.enqueue(context.Background(), 1.0, "team", 1, func(_ *queuedRequest) {
+		blockerIn <- struct{}{}
+		<-blockerRelease
+	})
+	if err != nil {
+		t.Fatalf("enqueue blocker: %v", err)
+	}
+	select {
+	case <-blockerIn:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocker was not dispatched")
+	}
+
+	// Second request queues behind it.
+	delivered2 := make(chan struct{}, 1)
+	req2, err := d.enqueue(context.Background(), 1.0, "team", 1, func(_ *queuedRequest) {
+		delivered2 <- struct{}{}
+	})
+	if err != nil {
+		t.Fatalf("enqueue second: %v", err)
+	}
+	if got := d.queueDepth(); got != 1 {
+		t.Fatalf("queue depth = %d, want 1", got)
+	}
+
+	// Cancel the queued request: evicted, channels closed.
+	d.cancel(req2)
+	if got := d.queueDepth(); got != 0 {
+		t.Errorf("queue depth after cancel = %d, want 0 (evicted)", got)
+	}
+	select {
+	case <-req2.done:
+	case <-time.After(2 * time.Second):
+		t.Error("cancelled request's done channel not closed")
+	}
+
+	// Free the slot; the cancelled request must never be delivered.
+	close(blockerRelease)
+	select {
+	case <-req1.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocker done not closed after release")
+	}
+	select {
+	case <-delivered2:
+		t.Error("cancelled request was delivered (ghost request)")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Cancel is idempotent.
+	d.cancel(req2)
+}
+
+// TestEnqueueContextCancelEvicts proves the enqueue safety net: cancelling
+// the caller's context while queued evicts the request without an explicit
+// cancel call from the handler.
+func TestEnqueueContextCancelEvicts(t *testing.T) {
+	d := newTestDispatcher(1)
+
+	blockerRelease := make(chan struct{})
+	blockerIn := make(chan struct{}, 1)
+	if _, err := d.enqueue(context.Background(), 1.0, "team", 1, func(_ *queuedRequest) {
+		blockerIn <- struct{}{}
+		<-blockerRelease
+	}); err != nil {
+		t.Fatalf("enqueue blocker: %v", err)
+	}
+	select {
+	case <-blockerIn:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocker was not dispatched")
+	}
+
+	ctx, cancelCtx := context.WithCancel(context.Background())
+	delivered := make(chan struct{}, 1)
+	req, err := d.enqueue(ctx, 1.0, "team", 1, func(_ *queuedRequest) {
+		delivered <- struct{}{}
+	})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if got := d.queueDepth(); got != 1 {
+		t.Fatalf("queue depth = %d, want 1", got)
+	}
+
+	cancelCtx()
+	deadline := time.Now().Add(2 * time.Second)
+	for d.queueDepth() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := d.queueDepth(); got != 0 {
+		t.Fatalf("queue depth after ctx cancel = %d, want 0 (evicted)", got)
+	}
+	select {
+	case <-req.done:
+	case <-time.After(2 * time.Second):
+		t.Error("done not closed after ctx cancel")
+	}
+
+	close(blockerRelease)
+	select {
+	case <-delivered:
+		t.Error("request delivered after its context was cancelled (ghost request)")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// TestDispatcherDispatchSignalsBeforeDeliveryCompletes pins the two-phase
+// channel semantics the queue-wait timeout relies on: dispatched closes when
+// the request leaves the queue, done closes only when delivery finishes — so
+// a slow upstream exchange never trips the queue-wait timeout.
+func TestDispatcherDispatchSignalsBeforeDeliveryCompletes(t *testing.T) {
+	d := newTestDispatcher(0) // unlimited concurrency
+
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	req, err := d.enqueue(context.Background(), 1.0, "team", 1, func(_ *queuedRequest) {
+		entered <- struct{}{}
+		<-release
+	})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery never started")
+	}
+
+	// Delivery is running: dispatched must be closed, done must not be.
+	select {
+	case <-req.dispatched:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatched not closed while request in flight")
+	}
+	select {
+	case <-req.done:
+		t.Fatal("done closed while delivery still running")
+	default:
+	}
+
+	close(release)
+	select {
+	case <-req.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("done not closed after delivery completed")
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -81,10 +82,21 @@ type queuedRequest struct {
 	enqueued  time.Time
 	ownerType string
 	ownerID   int64
-	// deliver sends the queued request to the proxy handler.
-	deliver func()
-	// done is closed when the request is dispatched or cancelled.
+	// deliver sends the queued request to the proxy handler. It receives the
+	// request itself (not a captured variable) so delivery never races the
+	// enqueueing goroutine's assignment.
+	deliver func(*queuedRequest)
+	// dispatched is closed when the dispatcher pops the request and starts
+	// delivery. Once dispatched, the queue-wait timeout no longer applies —
+	// the upstream exchange runs to completion under the request's context.
+	dispatched chan struct{}
+	// done is closed when delivery finishes, or when the request is
+	// cancelled while still queued.
 	done chan struct{}
+	// cancelled is set when the caller gives up while queued (queue-wait
+	// timeout or client disconnect); a cancelled request is evicted from
+	// the queue and never delivered.
+	cancelled atomic.Bool
 	// queuePos is the current position (updated while queued).
 	queuePos int
 	// index for heap.Interface
@@ -264,7 +276,18 @@ func (d *upstreamDispatcher) run() {
 
 		// Dispatch in a separate goroutine so the loop can continue.
 		go func(req *queuedRequest) {
-			req.deliver()
+			close(req.dispatched)
+			if req.cancelled.Load() {
+				// Evicted between pop and delivery start — never deliver a
+				// request whose caller is already gone.
+				d.mu.Lock()
+				d.inFlight--
+				d.mu.Unlock()
+				d.cond.Broadcast()
+				close(req.done)
+				return
+			}
+			req.deliver(req)
 			d.mu.Lock()
 			d.inFlight--
 			d.mu.Unlock()
@@ -274,16 +297,21 @@ func (d *upstreamDispatcher) run() {
 	}
 }
 
-// enqueue adds a request to the queue. Returns the queued request and a
-// channel that is closed when the request is dispatched.
-func (d *upstreamDispatcher) enqueue(ctx context.Context, weight float64, ownerType string, ownerID int64, deliver func()) (*queuedRequest, error) {
+// enqueue adds a request to the queue. The returned request's dispatched
+// channel closes when it leaves the queue and its done channel closes when
+// delivery finishes (or the request is cancelled while queued). If ctx is
+// cancelled while the request is still queued, the request is evicted — a
+// queued request whose caller is gone must never be dispatched (ghost
+// request).
+func (d *upstreamDispatcher) enqueue(ctx context.Context, weight float64, ownerType string, ownerID int64, deliver func(*queuedRequest)) (*queuedRequest, error) {
 	req := &queuedRequest{
-		weight:    weight,
-		enqueued:  time.Now(),
-		ownerType: ownerType,
-		ownerID:   ownerID,
-		deliver:   deliver,
-		done:      make(chan struct{}),
+		weight:     weight,
+		enqueued:   time.Now(),
+		ownerType:  ownerType,
+		ownerID:    ownerID,
+		deliver:    deliver,
+		dispatched: make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 
 	d.mu.Lock()
@@ -292,7 +320,38 @@ func (d *upstreamDispatcher) enqueue(ctx context.Context, weight float64, ownerT
 	d.mu.Unlock()
 	d.cond.Broadcast()
 
+	go func() {
+		select {
+		case <-ctx.Done():
+			d.cancel(req)
+		case <-req.done:
+		}
+	}()
+
 	return req, nil
+}
+
+// cancel evicts a queued request so it is never delivered: the request is
+// removed from the queue (if still queued) and its wait channels are closed.
+// A request that is already in flight is left alone — its delivery owns the
+// done channel, and the caller's context cancellation aborts the upstream
+// exchange. Idempotent.
+func (d *upstreamDispatcher) cancel(req *queuedRequest) {
+	if req.cancelled.Swap(true) {
+		return
+	}
+	d.mu.Lock()
+	stillQueued := req.index >= 0
+	if stillQueued {
+		heap.Remove(&d.queue, req.index)
+		d.updatePositions()
+	}
+	d.mu.Unlock()
+	if stillQueued {
+		d.cond.Broadcast()
+		close(req.dispatched)
+		close(req.done)
+	}
 }
 
 // positionTicker refreshes queue positions once per second so positions and
@@ -332,6 +391,14 @@ func (d *upstreamDispatcher) queueDepth() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return len(d.queue)
+}
+
+// position returns the request's current queue position (1 = dispatched
+// next). For a dispatched request this is the position it held when popped.
+func (d *upstreamDispatcher) position(req *queuedRequest) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return req.queuePos
 }
 
 // inFlightCount returns the current in-flight count.

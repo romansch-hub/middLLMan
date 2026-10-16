@@ -962,16 +962,18 @@ func TestIntegrationQoSPerOwnerVisibility(t *testing.T) {
 func TestIntegrationQoSRejectionSemantics(t *testing.T) {
 	_, client, baseURL := setupIntegrationTest(t)
 
-	// --- Part 1: request exceeding max queue wait → 503 + Retry-After ---
-	// max_queue_wait_seconds bounds the total time a request spends in the
-	// QoS path (queue + upstream exchange): the proxy handler's timer fires
-	// when the request has not completed within the limit. A slow upstream
-	// with a 1s limit exercises exactly that path.
-	upstream, _, release := blockingUpstream(t)
+	// --- Part 1: queued past max queue wait → 503 + Retry-After ---
+	// max_queue_wait_seconds bounds only the time spent waiting in the queue:
+	// once dispatched, the upstream exchange runs to completion. With one
+	// concurrency slot, the first request occupies it (the upstream blocks),
+	// the second request queues and is rejected with 503 + Retry-After after
+	// 1s — and must be evicted: never dispatched to the upstream, no usage
+	// recorded — while the in-flight first request completes normally.
+	upstream, received, release := blockingUpstream(t)
 	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
 		"name":                    "slow-upstream",
 		"base_url":                upstream.URL,
-		"max_concurrent_requests": 4,
+		"max_concurrent_requests": 1,
 		"queue_bypass":            false,
 		"max_queue_wait_seconds":  1,
 	})
@@ -988,15 +990,33 @@ func TestIntegrationQoSRejectionSemantics(t *testing.T) {
 	_, key := createTeamAndKey(t, client, baseURL, "slow-team", upstreamResp.ID)
 
 	chatBody := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
-	req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
-	if err != nil {
-		t.Fatalf("new proxy request: %v", err)
+	proxyReq := func() *http.Request {
+		req, err := http.NewRequest("POST", baseURL+"/v1/chat/completions", strings.NewReader(chatBody))
+		if err != nil {
+			t.Fatalf("new proxy request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		return req
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
 
-	// The upstream holds the request past the 1s limit → 503 + Retry-After.
-	timeoutResp, err := client.Do(req)
+	// Request 1 occupies the single slot; the upstream blocks it.
+	blockerDone := make(chan *http.Response, 1)
+	go func() {
+		r, err := client.Do(proxyReq())
+		if err != nil {
+			t.Errorf("blocker request: %v", err)
+		}
+		blockerDone <- r
+	}()
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never received the blocker request")
+	}
+
+	// Request 2 queues behind it and exceeds the 1s queue wait → 503.
+	timeoutResp, err := client.Do(proxyReq())
 	if err != nil {
 		t.Fatalf("timeout request: %v", err)
 	}
@@ -1008,9 +1028,35 @@ func TestIntegrationQoSRejectionSemantics(t *testing.T) {
 		t.Errorf("timeout Retry-After = %q, want 1", got)
 	}
 
-	// Let the in-flight request finish before the test DB is torn down.
+	// Release the upstream: the in-flight blocker completes normally (the
+	// queue-wait timeout must not fire mid-exchange)...
 	close(release)
-	time.Sleep(300 * time.Millisecond)
+	blockerResp := <-blockerDone
+	if blockerResp == nil {
+		t.Fatal("blocker request failed")
+	}
+	blockerResp.Body.Close()
+	if blockerResp.StatusCode != http.StatusOK {
+		t.Errorf("blocker status = %d, want 200 (timeout must not fire while in flight)", blockerResp.StatusCode)
+	}
+
+	// ...and the evicted request never reaches the upstream (ghost guard).
+	select {
+	case <-received:
+		t.Error("timed-out request was dispatched to the upstream (ghost request)")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// No usage was recorded for the evicted request — only the blocker's 49
+	// tokens.
+	resp = doJSON(t, client, baseURL, "GET", "/api/admin/usage", nil)
+	var usageEvents []struct {
+		TotalTokens int64 `json:"total_tokens"`
+	}
+	decodeRespJSON(t, resp, &usageEvents)
+	if len(usageEvents) != 1 || usageEvents[0].TotalTokens != 49 {
+		t.Errorf("usage events = %+v, want exactly one event with 49 tokens (the blocker)", usageEvents)
+	}
 
 	// --- Part 2: hard cap → 429 + Retry-After + X-RateLimit-* ---
 	normal := mockUpstream(t)
