@@ -295,28 +295,37 @@ func alertSlackText(source, eventType string, payload map[string]any) string {
 	}
 }
 
+// deliverAlert POSTs body to url once and returns the HTTP status.
+func deliverAlert(ctx context.Context, url string, body []byte) (int, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
 // postWithRetry POSTs the payload with 3 retries and exponential backoff,
 // then records last_fired_at.
 func (s *Server) postWithRetry(ctx context.Context, channelID int64, url string, body []byte) {
-	client := &http.Client{Timeout: 10 * time.Second}
 	backoff := time.Second
 	for attempt := 0; attempt < 3; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-		if err != nil {
+		status, err := deliverAlert(ctx, url, body)
+		if err == nil && status >= 200 && status < 300 {
+			_, _ = s.pool.Exec(context.Background(),
+				`UPDATE alert_channels SET last_fired_at = now() WHERE id = $1`, channelID)
 			return
 		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				_, _ = s.pool.Exec(context.Background(),
-					`UPDATE alert_channels SET last_fired_at = now() WHERE id = $1`, channelID)
-				return
-			}
+		if attempt < 2 {
+			time.Sleep(backoff)
+			backoff *= 2
 		}
-		time.Sleep(backoff)
-		backoff *= 2
 	}
 	log.Printf("alerts: channel %d: delivery failed after 3 attempts", channelID)
 }

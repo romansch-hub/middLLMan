@@ -51,6 +51,15 @@ func setupIntegrationTest(t *testing.T) (*httptest.Server, *http.Client, string)
 // config; enterprise tests use it to attach a license.
 func setupIntegrationTestWithCfg(t *testing.T, cfg config.Config) (*httptest.Server, *http.Client, string) {
 	t.Helper()
+	srv, _, client, baseURL := setupIntegrationTestWithServer(t, cfg)
+	return srv, client, baseURL
+}
+
+// setupIntegrationTestWithServer is setupIntegrationTestWithCfg but also
+// returns the *Server, for tests that drive internals (e.g. the alert
+// forwarder) directly instead of waiting on the background worker.
+func setupIntegrationTestWithServer(t *testing.T, cfg config.Config) (*httptest.Server, *Server, *http.Client, string) {
+	t.Helper()
 	ctx := context.Background()
 	url := testDBURL(t)
 
@@ -70,8 +79,8 @@ func setupIntegrationTestWithCfg(t *testing.T, cfg config.Config) (*httptest.Ser
 		t.Fatalf("bootstrap admin: %v", err)
 	}
 
-	handler := New(pool, cfg)
-	srv := httptest.NewServer(handler)
+	server := NewServer(pool, cfg)
+	srv := httptest.NewServer(server)
 	t.Cleanup(srv.Close)
 
 	jar, err := cookiejar.New(nil)
@@ -97,7 +106,7 @@ func setupIntegrationTestWithCfg(t *testing.T, cfg config.Config) (*httptest.Ser
 		t.Fatalf("admin login: status %d", resp.StatusCode)
 	}
 
-	return srv, client, srv.URL
+	return srv, server, client, srv.URL
 }
 
 // wipeTestDB truncates all tables so each test starts clean.
@@ -190,9 +199,9 @@ func TestIntegrationFullFlow(t *testing.T) {
 
 	// 1. Create an upstream pointing at the mock server.
 	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
-		"name":    "test-upstream",
+		"name":     "test-upstream",
 		"base_url": upstream.URL,
-		"api_key": "sk-upstream-secret",
+		"api_key":  "sk-upstream-secret",
 	})
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
@@ -709,11 +718,11 @@ func TestIntegrationUpstreamQoS(t *testing.T) {
 
 	// Create upstream with QoS settings.
 	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
-		"name":                     "qos-upstream",
-		"base_url":                 "http://localhost:9999",
-		"max_concurrent_requests":  4,
-		"queue_bypass":             false,
-		"max_queue_wait_seconds":   30,
+		"name":                    "qos-upstream",
+		"base_url":                "http://localhost:9999",
+		"max_concurrent_requests": 4,
+		"queue_bypass":            false,
+		"max_queue_wait_seconds":  30,
 	})
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
@@ -721,10 +730,10 @@ func TestIntegrationUpstreamQoS(t *testing.T) {
 		t.Fatalf("create upstream: status %d, body %s", resp.StatusCode, body)
 	}
 	var upstreamResp struct {
-		ID                  int64  `json:"id"`
-		MaxConcurrent       int    `json:"max_concurrent_requests"`
-		QueueBypass         bool   `json:"queue_bypass"`
-		MaxQueueWaitSeconds *int   `json:"max_queue_wait_seconds"`
+		ID                  int64 `json:"id"`
+		MaxConcurrent       int   `json:"max_concurrent_requests"`
+		QueueBypass         bool  `json:"queue_bypass"`
+		MaxQueueWaitSeconds *int  `json:"max_queue_wait_seconds"`
 	}
 	decodeRespJSON(t, resp, &upstreamResp)
 	if upstreamResp.MaxConcurrent != 4 {

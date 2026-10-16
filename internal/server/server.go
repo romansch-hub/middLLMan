@@ -136,6 +136,13 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	mux.Handle("POST /api/admin/intent/baselines/recompute", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("intent", http.HandlerFunc(s.recomputeIntentBaselines)))))
 	mux.Handle("GET /api/admin/intent/anomalies", s.requireAdmin(s.requireFeature("intent", http.HandlerFunc(s.listIntentAnomalies))))
 
+	// v3 M7: alerting + SIEM streaming — feature `alerts`.
+	mux.Handle("GET /api/admin/alert-channels", s.requireAdmin(s.requireFeature("alerts", http.HandlerFunc(s.listAlertChannels))))
+	mux.Handle("POST /api/admin/alert-channels", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("alerts", http.HandlerFunc(s.createAlertChannel)))))
+	mux.Handle("PATCH /api/admin/alert-channels/{id}", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("alerts", http.HandlerFunc(s.updateAlertChannel)))))
+	mux.Handle("DELETE /api/admin/alert-channels/{id}", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("alerts", http.HandlerFunc(s.deleteAlertChannel)))))
+	mux.Handle("POST /api/admin/alert-channels/{id}/test", s.requireAdmin(s.requireRole(roleOperator, s.requireFeature("alerts", http.HandlerFunc(s.testAlertChannel)))))
+
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
 	mux.HandleFunc("POST /api/invitations/{token}/redeem", s.redeemInvitation)
