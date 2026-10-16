@@ -9,6 +9,10 @@ test-license.txt
 # Auto-generated encryption key file (secrets at rest).
 .mllm-encryption-key
 
+# Local load-test output (never commit): full report + raw run artifacts.
+docs/loadtest-report-*.md
+docs/loadtest-2026-10-16/
+
 # Go build artifacts.
 /bin/
 /middllman
