@@ -98,6 +98,11 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	mux.Handle("GET /api/admin/inventory", s.requireAdmin(s.requireFeature("inventory", http.HandlerFunc(s.inventoryOverview))))
 	mux.Handle("GET /api/admin/inventory/shadow", s.requireAdmin(s.requireFeature("inventory", http.HandlerFunc(s.inventoryShadow))))
 
+	// v3 M3: posture assessment — feature `posture`, read-only.
+	mux.Handle("GET /api/admin/posture", s.requireAdmin(s.requireFeature("posture", http.HandlerFunc(s.postureOverview))))
+	mux.Handle("GET /api/admin/posture/coverage", s.requireAdmin(s.requireFeature("posture", http.HandlerFunc(s.postureCoverage))))
+	mux.Handle("GET /api/admin/posture/gaps", s.requireAdmin(s.requireFeature("posture", http.HandlerFunc(s.postureGaps))))
+
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
 	mux.HandleFunc("POST /api/invitations/{token}/redeem", s.redeemInvitation)
