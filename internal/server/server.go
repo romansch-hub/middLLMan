@@ -103,6 +103,15 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	mux.Handle("GET /api/admin/posture/coverage", s.requireAdmin(s.requireFeature("posture", http.HandlerFunc(s.postureCoverage))))
 	mux.Handle("GET /api/admin/posture/gaps", s.requireAdmin(s.requireFeature("posture", http.HandlerFunc(s.postureGaps))))
 
+	// v3 M4: red teaming — feature `redteam`, admin role only.
+	mux.Handle("GET /api/admin/redteam/corpus", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.redteamCorpus)))))
+	mux.Handle("POST /api/admin/redteam/runs", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.createRedteamRun)))))
+	mux.Handle("GET /api/admin/redteam/runs", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.listRedteamRuns)))))
+	mux.Handle("GET /api/admin/redteam/runs/{id}", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.getRedteamRun)))))
+	mux.Handle("GET /api/admin/redteam/runs/{id}/findings", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.listRedteamFindings)))))
+	mux.Handle("POST /api/admin/redteam/runs/{id}/cancel", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.cancelRedteamRun)))))
+	mux.Handle("POST /api/admin/redteam/findings/{id}/policy", s.requireAdmin(s.requireRole(roleAdmin, s.requireFeature("redteam", http.HandlerFunc(s.redteamFindingPolicy)))))
+
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
 	mux.HandleFunc("POST /api/invitations/{token}/redeem", s.redeemInvitation)

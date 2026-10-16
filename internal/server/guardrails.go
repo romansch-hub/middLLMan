@@ -1014,17 +1014,18 @@ type auditEvent struct {
 	PromptTokens     *int64    `json:"prompt_tokens"`
 	CompletionTokens *int64    `json:"completion_tokens"`
 	LatencyMS        *int64    `json:"latency_ms"`
+	RedteamRunID     *int64    `json:"redteam_run_id,omitempty"`
 }
 
 const auditEventColumns = `id, virtual_key_id, owner_type, owner_id, upstream_server_id,
-	method, path, verdict, matched_rules, prompt_tokens, completion_tokens, latency_ms, created_at, model`
+	method, path, verdict, matched_rules, prompt_tokens, completion_tokens, latency_ms, created_at, model, redteam_run_id`
 
 func scanAuditEvent(row ruleScanner) (auditEvent, error) {
 	var e auditEvent
 	var ownerType *string
 	err := row.Scan(&e.ID, &e.VirtualKeyID, &ownerType, &e.OwnerID, &e.UpstreamServerID,
 		&e.Method, &e.Path, &e.Verdict, &e.MatchedRules,
-		&e.PromptTokens, &e.CompletionTokens, &e.LatencyMS, &e.CreatedAt, &e.Model)
+		&e.PromptTokens, &e.CompletionTokens, &e.LatencyMS, &e.CreatedAt, &e.Model, &e.RedteamRunID)
 	if err != nil {
 		return e, err
 	}

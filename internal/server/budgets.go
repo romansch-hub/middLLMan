@@ -199,7 +199,7 @@ func (s *Server) usageStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	query := `SELECT id, virtual_key_id, owner_type, owner_id, upstream_server_id,
-	                 prompt_tokens, completion_tokens, estimated, created_at
+	                 prompt_tokens, completion_tokens, estimated, created_at, model
 	          FROM usage_events WHERE created_at >= $1 AND created_at <= $2`
 	args := []any{from, to}
 	if ownerType != "" && ownerIDStr != "" {
@@ -220,7 +220,7 @@ func (s *Server) usageStats(w http.ResponseWriter, r *http.Request) {
 
 	type event struct {
 		ID               int64     `json:"id"`
-		VirtualKeyID     int64     `json:"virtual_key_id"`
+		VirtualKeyID     *int64    `json:"virtual_key_id"` // NULL for red-team (test) rows
 		OwnerType        string    `json:"owner_type"`
 		OwnerID          int64     `json:"owner_id"`
 		UpstreamServerID int64     `json:"upstream_server_id"`
@@ -228,13 +228,14 @@ func (s *Server) usageStats(w http.ResponseWriter, r *http.Request) {
 		CompletionTokens int64     `json:"completion_tokens"`
 		TotalTokens      int64     `json:"total_tokens"`
 		Estimated        bool      `json:"estimated"`
+		Model            *string   `json:"model,omitempty"`
 		CreatedAt        time.Time `json:"created_at"`
 	}
 	events := []event{}
 	for rows.Next() {
 		var e event
 		if err := rows.Scan(&e.ID, &e.VirtualKeyID, &e.OwnerType, &e.OwnerID,
-			&e.UpstreamServerID, &e.PromptTokens, &e.CompletionTokens, &e.Estimated, &e.CreatedAt); err != nil {
+			&e.UpstreamServerID, &e.PromptTokens, &e.CompletionTokens, &e.Estimated, &e.CreatedAt, &e.Model); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
