@@ -15,7 +15,7 @@ import (
 
 // New builds the root HTTP handler.
 func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
-	s := &Server{pool: pool, cfg: cfg, qos: newQoSManager(pool), ratelimits: newRateLimiter()}
+	s := &Server{pool: pool, cfg: cfg, qos: newQoSManager(pool), ratelimits: newRateLimiter(), models: newModelRegistry()}
 	if s.cfg.GuardrailsMaxBodyBytes <= 0 {
 		s.cfg.GuardrailsMaxBodyBytes = config.DefaultGuardrailsMaxBodyBytes
 	}
@@ -69,6 +69,7 @@ func New(pool *pgxpool.Pool, cfg config.Config) http.Handler {
 	mux.Handle("GET /api/admin/audit", s.requireAdmin(http.HandlerFunc(s.listAudit)))
 	mux.Handle("GET /api/admin/audit/export", s.requireAdmin(http.HandlerFunc(s.exportAudit)))
 	mux.Handle("GET /api/admin/audit/summary", s.requireAdmin(http.HandlerFunc(s.auditSummary)))
+	mux.Handle("GET /api/admin/catalog/models", s.requireAdmin(http.HandlerFunc(s.modelCatalog)))
 
 	// Enterprise SSO admin endpoints (gated by license).
 	mux.Handle("GET /api/admin/sso", s.requireAdmin(http.HandlerFunc(s.getSSOSettings)))
@@ -102,6 +103,8 @@ type Server struct {
 	cfg        config.Config
 	qos        *qosManager
 	ratelimits *rateLimiter
+	// models is the v2 observed-model registry feeding the model catalog.
+	models *modelRegistry
 }
 
 func health(w http.ResponseWriter, r *http.Request) {

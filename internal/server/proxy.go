@@ -143,8 +143,12 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	promptEstimate := estimatePromptTokens(reqBody)
 
 	// 3b2. Model allowlist (v2): the key's list wins over its team's; NULL
-	// (no list anywhere) allows every model.
+	// (no list anywhere) allows every model. The model name also feeds the
+	// catalog's observed-model registry.
 	if model := extractModelName(reqBody); model != "" {
+		if s.models != nil {
+			s.models.observe(upstreamID, model)
+		}
 		allowlist := keyAllowlist
 		if len(allowlist) == 0 {
 			allowlist = teamAllowlist

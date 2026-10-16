@@ -1261,3 +1261,106 @@ func TestIntegrationProxyResponseGuardrails(t *testing.T) {
 		}
 	}
 }
+
+// TestIntegrationModelCatalog covers the unified model catalog: live
+// /v1/models fetch merged with proxy-observed models, risk/quarantine flags,
+// and per-upstream fetch errors.
+func TestIntegrationModelCatalog(t *testing.T) {
+	mock := newMockGuardrailUpstream(t)
+	_, client, baseURL := setupIntegrationTest(t)
+
+	// Upstream with a working /v1/models.
+	resp := doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name": "cat-upstream", "base_url": mock.URL,
+	})
+	var up struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &up)
+	upID := up.ID
+
+	// Upstream that is unreachable (live fetch fails).
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/upstreams", map[string]any{
+		"name": "dead-upstream", "base_url": "http://127.0.0.1:1",
+	})
+	var dead struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &dead)
+
+	// A key + one proxied request so the registry observes a model name.
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/teams", map[string]any{"name": "cat-team"})
+	var team struct {
+		ID int64 `json:"id"`
+	}
+	decodeRespJSON(t, resp, &team)
+	resp = doJSON(t, client, baseURL, "POST", "/api/admin/keys", map[string]any{
+		"label": "cat-key", "team_id": team.ID, "upstream_server_id": upID,
+	})
+	var k struct {
+		Key string `json:"key"`
+	}
+	decodeRespJSON(t, resp, &k)
+	status, _, _ := proxyChat(t, client, baseURL, k.Key,
+		`{"model":"observed-model","messages":[{"role":"user","content":"hi"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("proxy: expected 200, got %d", status)
+	}
+
+	// Risk flags on the live upstream.
+	resp = doJSON(t, client, baseURL, "PATCH", "/api/admin/upstreams/"+strconv.FormatInt(upID, 10), map[string]any{
+		"risk_score": 42, "risk_notes": "watchlist", "quarantined": true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("risk patch: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Catalog: live + observed models merged, flags reflected.
+	resp = doJSON(t, client, baseURL, "GET", "/api/admin/catalog/models", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("catalog: status %d", resp.StatusCode)
+	}
+	var catalog struct {
+		Upstreams []catalogUpstream `json:"upstreams"`
+	}
+	decodeRespJSON(t, resp, &catalog)
+	if len(catalog.Upstreams) != 2 {
+		t.Fatalf("catalog: expected 2 upstreams, got %d", len(catalog.Upstreams))
+	}
+	byID := map[int64]*catalogUpstream{}
+	for i := range catalog.Upstreams {
+		byID[catalog.Upstreams[i].ID] = &catalog.Upstreams[i]
+	}
+	live := byID[upID]
+	if live == nil || !live.LiveFetch || live.FetchError != "" {
+		t.Fatalf("live upstream entry: %+v", live)
+	}
+	if !live.Quarantined || live.RiskScore == nil || *live.RiskScore != 42 || live.RiskNotes == nil || *live.RiskNotes != "watchlist" {
+		t.Fatalf("live upstream flags: %+v", live)
+	}
+	models := map[string]bool{}
+	for _, m := range live.Models {
+		models[m.ID] = m.Observed
+	}
+	if _, ok := models["test-model"]; !ok {
+		t.Fatalf("live model test-model missing: %+v", live.Models)
+	}
+	if v, ok := models["test-model"]; !ok || v {
+		t.Fatal("test-model came from /v1/models, not from observed traffic")
+	}
+	if _, ok := models["observed-model"]; !ok {
+		t.Fatalf("observed model missing: %+v", live.Models)
+	}
+	if v, ok := models["observed-model"]; !ok || !v {
+		t.Fatal("observed-model should be marked observed")
+	}
+
+	deadUp := byID[dead.ID]
+	if deadUp == nil || deadUp.LiveFetch || deadUp.FetchError == "" {
+		t.Fatalf("dead upstream entry: %+v", deadUp)
+	}
+	if len(deadUp.Models) != 0 {
+		t.Fatalf("dead upstream should have no models: %+v", deadUp.Models)
+	}
+}
