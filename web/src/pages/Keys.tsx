@@ -5,7 +5,9 @@ import {
   listTeams,
   listProviders,
   listUsers,
+  parseModelList,
   revokeKey,
+  updateKey,
   type AdminUser,
   type Team,
   type Provider,
@@ -44,7 +46,13 @@ export default function Keys() {
   const [tpmLimit, setTpmLimit] = useState("");
   const [maxParallel, setMaxParallel] = useState("");
   const [rateShadow, setRateShadow] = useState(false);
+  const [allowedModels, setAllowedModels] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  // Model allowlist editor: modelsKey is the key being edited.
+  const [modelsKey, setModelsKey] = useState<VirtualKey | null>(null);
+  const [modelsText, setModelsText] = useState("");
+  const [modelsSaving, setModelsSaving] = useState(false);
 
   // After creation, show the plaintext key once.
   const [createdKey, setCreatedKey] = useState<VirtualKey | null>(null);
@@ -85,6 +93,7 @@ export default function Keys() {
     setTpmLimit("");
     setMaxParallel("");
     setRateShadow(false);
+    setAllowedModels("");
   };
 
   const onSubmit = async (e: FormEvent) => {
@@ -101,6 +110,7 @@ export default function Keys() {
         tpm_limit?: number;
         max_parallel_requests?: number;
         rate_limit_shadow?: boolean;
+        model_allowlist?: string[];
       } = {
         label,
         upstream_server_id: Number(providerID),
@@ -115,6 +125,8 @@ export default function Keys() {
       if (maxParallel.trim() !== "")
         input.max_parallel_requests = Number(maxParallel);
       if (rateShadow) input.rate_limit_shadow = true;
+      const models = parseModelList(allowedModels);
+      if (models.length > 0) input.model_allowlist = models;
       const created = await createKey(input);
       setCreatedKey(created);
       setCopied(false);
@@ -144,6 +156,32 @@ export default function Keys() {
     if (!createdKey?.key) return;
     await navigator.clipboard.writeText(createdKey.key);
     setCopied(true);
+  };
+
+  const startEditModels = (k: VirtualKey) => {
+    setModelsKey(k);
+    setModelsText((k.model_allowlist ?? []).join(", "));
+    setError(null);
+  };
+
+  const onSaveModels = async () => {
+    if (!modelsKey) return;
+    setError(null);
+    setModelsSaving(true);
+    try {
+      // An empty list clears the allowlist (all models allowed again).
+      await updateKey(modelsKey.id, {
+        model_allowlist: parseModelList(modelsText),
+      });
+      setModelsKey(null);
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to update allowlist.",
+      );
+    } finally {
+      setModelsSaving(false);
+    }
   };
 
   const ownerLabel = (k: VirtualKey): string => {
@@ -334,6 +372,16 @@ export default function Keys() {
               />
             </label>
           </div>
+          <label className="mt-4 block text-sm text-slate-400">
+            Allowed models (optional, comma-separated)
+            <input
+              type="text"
+              placeholder="gpt-4o, claude-sonnet — empty = all models"
+              value={allowedModels}
+              onChange={(e) => setAllowedModels(e.target.value)}
+              className={inputClass}
+            />
+          </label>
           <label className="mt-4 flex items-center gap-2 text-sm text-slate-400">
             <input
               type="checkbox"
@@ -365,6 +413,40 @@ export default function Keys() {
         </form>
       )}
 
+      {modelsKey && (
+        <div className="mt-6 rounded-xl border border-white/10 bg-white/[0.03] p-6">
+          <h2 className="text-sm font-medium text-white">
+            Allowed models — {modelsKey.label}
+          </h2>
+          <p className="mt-1 text-sm text-slate-400">
+            Comma-separated model names this key may use. A key's allowlist
+            wins over its team's. Leave empty to allow all models.
+          </p>
+          <input
+            type="text"
+            placeholder="gpt-4o, claude-sonnet — empty = all models"
+            value={modelsText}
+            onChange={(e) => setModelsText(e.target.value)}
+            className={inputClass}
+          />
+          <div className="mt-4 flex gap-3">
+            <button
+              onClick={onSaveModels}
+              disabled={modelsSaving}
+              className={buttonClass}
+            >
+              {modelsSaving ? "Saving…" : "Save allowlist"}
+            </button>
+            <button
+              onClick={() => setModelsKey(null)}
+              className={ghostButtonClass}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="mt-6 overflow-x-auto rounded-xl border border-white/10">
         <table className="w-full text-left text-sm">
           <thead className="border-b border-white/10 text-slate-400">
@@ -373,6 +455,7 @@ export default function Keys() {
               <th className="px-4 py-3 font-medium">Scope</th>
               <th className="px-4 py-3 font-medium">Owner</th>
               <th className="px-4 py-3 font-medium">Provider</th>
+              <th className="px-4 py-3 font-medium">Models</th>
               <th className="px-4 py-3 font-medium">Created</th>
               <th className="px-4 py-3 font-medium">Status</th>
               <th className="px-4 py-3 font-medium text-right">Actions</th>
@@ -381,13 +464,13 @@ export default function Keys() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={8} className="px-4 py-6 text-center text-slate-500">
                   Loading…
                 </td>
               </tr>
             ) : keys.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={8} className="px-4 py-6 text-center text-slate-500">
                   No virtual keys yet.
                 </td>
               </tr>
@@ -406,6 +489,19 @@ export default function Keys() {
                   <td className="px-4 py-3 text-slate-300">
                     {providerName(k.upstream_server_id)}
                   </td>
+                  <td className="px-4 py-3 text-slate-300">
+                    {k.model_allowlist && k.model_allowlist.length > 0 ? (
+                      <span
+                        title={k.model_allowlist.join(", ")}
+                        className="text-indigo-300"
+                      >
+                        {k.model_allowlist.length} model
+                        {k.model_allowlist.length === 1 ? "" : "s"}
+                      </span>
+                    ) : (
+                      <span className="text-slate-500">All</span>
+                    )}
+                  </td>
                   <td className="px-4 py-3 text-slate-400">
                     {formatDate(k.created_at)}
                   </td>
@@ -417,6 +513,12 @@ export default function Keys() {
                     )}
                   </td>
                   <td className="px-4 py-3 text-right">
+                    <button
+                      onClick={() => startEditModels(k)}
+                      className={ghostButtonClass + " mr-2"}
+                    >
+                      Models
+                    </button>
                     {!k.revoked_at && (
                       <button
                         onClick={() => onRevoke(k)}

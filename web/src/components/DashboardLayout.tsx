@@ -11,6 +11,13 @@ const navItems = [
   { to: "/app/sso", label: "SSO" },
 ];
 
+const securityItems = [
+  { to: "/app/security", label: "Overview", end: true },
+  { to: "/app/security/policies", label: "Policies" },
+  { to: "/app/security/audit", label: "Audit log" },
+  { to: "/app/security/catalog", label: "Model catalog" },
+];
+
 const settingsItems = [
   { to: "/app/settings/invitations", label: "Invitations" },
 ];
@@ -37,6 +44,25 @@ export default function DashboardLayout() {
         </div>
         <nav className="flex flex-1 flex-col gap-1 px-2 py-4">
           {navItems.map((item) => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.end}
+              className={({ isActive }) =>
+                `rounded-md px-3 py-2 text-sm ${
+                  isActive
+                    ? "bg-white/10 text-white"
+                    : "text-slate-400 hover:bg-white/5 hover:text-white"
+                }`
+              }
+            >
+              {item.label}
+            </NavLink>
+          ))}
+          <div className="mt-4 mb-1 px-3 text-xs font-medium uppercase tracking-wider text-slate-500">
+            Security
+          </div>
+          {securityItems.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}

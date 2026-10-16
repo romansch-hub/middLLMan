@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import {
   createProvider,
   deleteProvider,
@@ -6,6 +6,19 @@ import {
   updateProvider,
   type Provider,
 } from "../lib/admin";
+
+function riskBadge(score: number | null): ReactElement {
+  if (score == null) {
+    return <span className="text-slate-500">—</span>;
+  }
+  const cls =
+    score >= 70
+      ? "bg-red-500/15 text-red-300"
+      : score >= 40
+        ? "bg-amber-500/15 text-amber-300"
+        : "bg-emerald-500/15 text-emerald-300";
+  return <span className={`rounded-full px-2 py-0.5 text-xs ${cls}`}>{score}</span>;
+}
 
 const inputClass =
   "mt-1 w-full rounded-md border border-white/10 bg-[#0f1115] px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none";
@@ -35,6 +48,9 @@ export default function Providers() {
   const [maxConcurrent, setMaxConcurrent] = useState("");
   const [queueBypass, setQueueBypass] = useState(false);
   const [maxQueueWait, setMaxQueueWait] = useState("");
+  const [riskScore, setRiskScore] = useState("");
+  const [riskNotes, setRiskNotes] = useState("");
+  const [quarantined, setQuarantined] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const load = async () => {
@@ -61,6 +77,9 @@ export default function Providers() {
     setMaxConcurrent("");
     setQueueBypass(false);
     setMaxQueueWait("");
+    setRiskScore("");
+    setRiskNotes("");
+    setQuarantined(false);
   };
 
   const startEdit = (u: Provider) => {
@@ -76,6 +95,9 @@ export default function Providers() {
     setMaxQueueWait(
       u.max_queue_wait_seconds != null ? String(u.max_queue_wait_seconds) : "",
     );
+    setRiskScore(u.risk_score != null ? String(u.risk_score) : "");
+    setRiskNotes(u.risk_notes ?? "");
+    setQuarantined(u.quarantined);
     setError(null);
   };
 
@@ -106,12 +128,20 @@ export default function Providers() {
           max_concurrent_requests?: number;
           queue_bypass?: boolean;
           max_queue_wait_seconds?: number | null;
+          risk_score?: number;
+          risk_notes?: string;
+          quarantined?: boolean;
         } = {
           name,
           base_url: baseURL,
           ...qos,
         };
         if (apiKey !== "") patch.api_key = apiKey;
+        // Risk fields only exist on edit (create has no risk fields); an
+        // empty score field leaves the stored score unchanged.
+        if (riskScore.trim() !== "") patch.risk_score = Number(riskScore);
+        patch.risk_notes = riskNotes;
+        patch.quarantined = quarantined;
         await updateProvider(editing.id, patch);
       } else {
         await createProvider({
@@ -145,6 +175,18 @@ export default function Providers() {
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete provider.");
+    }
+  };
+
+  const onToggleQuarantine = async (u: Provider) => {
+    setError(null);
+    try {
+      await updateProvider(u.id, { quarantined: !u.quarantined });
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to update quarantine.",
+      );
     }
   };
 
@@ -251,6 +293,43 @@ export default function Providers() {
               Bypass queue (no concurrency limit)
             </label>
           </div>
+          {editing && (
+            <>
+              <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                <label className="block text-sm text-slate-400">
+                  Risk score (0–100, optional)
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    placeholder="unscored"
+                    value={riskScore}
+                    onChange={(e) => setRiskScore(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
+                <label className="block text-sm text-slate-400">
+                  Risk notes
+                  <input
+                    type="text"
+                    placeholder="e.g. elevated error rate, watchlist"
+                    value={riskNotes}
+                    onChange={(e) => setRiskNotes(e.target.value)}
+                    className={inputClass}
+                  />
+                </label>
+              </div>
+              <label className="mt-4 flex items-center gap-2 text-sm text-slate-400">
+                <input
+                  type="checkbox"
+                  checked={quarantined}
+                  onChange={(e) => setQuarantined(e.target.checked)}
+                  className="h-4 w-4 rounded border-white/10 bg-[#0f1115] accent-red-500"
+                />
+                Quarantine — reject all proxied traffic with 503
+              </label>
+            </>
+          )}
           <div className="mt-6 flex gap-3">
             <button type="submit" disabled={submitting} className={buttonClass}>
               {submitting
@@ -279,6 +358,7 @@ export default function Providers() {
               <th className="px-4 py-3 font-medium">API key</th>
               <th className="px-4 py-3 font-medium">Max concurrent</th>
               <th className="px-4 py-3 font-medium">Queue</th>
+              <th className="px-4 py-3 font-medium">Risk</th>
               <th className="px-4 py-3 font-medium">Created</th>
               <th className="px-4 py-3 font-medium text-right">Actions</th>
             </tr>
@@ -286,13 +366,13 @@ export default function Providers() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={8} className="px-4 py-6 text-center text-slate-500">
                   Loading…
                 </td>
               </tr>
             ) : providers.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={8} className="px-4 py-6 text-center text-slate-500">
                   No provider servers yet.
                 </td>
               </tr>
@@ -320,10 +400,29 @@ export default function Providers() {
                       <span className="text-emerald-400">Fair-share</span>
                     )}
                   </td>
+                  <td className="px-4 py-3">
+                    <div className="flex items-center gap-2">
+                      {riskBadge(u.risk_score)}
+                      {u.quarantined && (
+                        <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-xs text-red-300">
+                          Quarantined
+                        </span>
+                      )}
+                    </div>
+                  </td>
                   <td className="px-4 py-3 text-slate-400">
                     {formatDate(u.created_at)}
                   </td>
                   <td className="px-4 py-3 text-right">
+                    <button
+                      onClick={() => onToggleQuarantine(u)}
+                      className={
+                        (u.quarantined ? ghostButtonClass : dangerButtonClass) +
+                        " mr-2"
+                      }
+                    >
+                      {u.quarantined ? "Unquarantine" : "Quarantine"}
+                    </button>
                     <button
                       onClick={() => startEdit(u)}
                       className={ghostButtonClass + " mr-2"}

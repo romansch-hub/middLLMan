@@ -3,6 +3,7 @@ import {
   createTeam,
   deleteTeam,
   listTeams,
+  parseModelList,
   updateTeam,
   type Team,
 } from "../lib/admin";
@@ -34,6 +35,7 @@ export default function Teams() {
   const [maxParallel, setMaxParallel] = useState("");
   const [rateShadow, setRateShadow] = useState(false);
   const [priorityTier, setPriorityTier] = useState("normal");
+  const [allowedModels, setAllowedModels] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const load = async () => {
@@ -60,6 +62,7 @@ export default function Teams() {
     setMaxParallel("");
     setRateShadow(false);
     setPriorityTier("normal");
+    setAllowedModels("");
   };
 
   const startEdit = (t: Team) => {
@@ -72,6 +75,7 @@ export default function Teams() {
       t.max_parallel_requests != null ? String(t.max_parallel_requests) : "",
     );
     setRateShadow(t.rate_limit_shadow);
+    setAllowedModels((t.model_allowlist ?? []).join(", "));
     // The server reports the built-in tier name; a custom multiplier (set
     // via the Budgets page) reports "" — keep it selected so saving does
     // not silently reset it.
@@ -91,6 +95,7 @@ export default function Teams() {
         max_parallel_requests?: number;
         rate_limit_shadow?: boolean;
         priority_tier?: string;
+        model_allowlist?: string[];
       } = { name };
       if (rpmLimit.trim() !== "") input.rpm_limit = Number(rpmLimit);
       if (tpmLimit.trim() !== "") input.tpm_limit = Number(tpmLimit);
@@ -98,6 +103,9 @@ export default function Teams() {
         input.max_parallel_requests = Number(maxParallel);
       if (rateShadow) input.rate_limit_shadow = true;
       if (priorityTier !== "custom") input.priority_tier = priorityTier;
+      // Team update is a full replace: always send the parsed allowlist
+      // (empty clears it back to all models).
+      input.model_allowlist = parseModelList(allowedModels);
       if (editing) {
         await updateTeam(editing.id, input);
       } else {
@@ -228,6 +236,16 @@ export default function Teams() {
               />
             </label>
           </div>
+          <label className="mt-4 block text-sm text-slate-400">
+            Allowed models (optional, comma-separated)
+            <input
+              type="text"
+              placeholder="gpt-4o, claude-sonnet — empty = all models"
+              value={allowedModels}
+              onChange={(e) => setAllowedModels(e.target.value)}
+              className={inputClass}
+            />
+          </label>
           <label className="mt-4 flex items-center gap-2 text-sm text-slate-400">
             <input
               type="checkbox"
@@ -270,6 +288,7 @@ export default function Teams() {
               <th className="px-4 py-3 font-medium">Tier</th>
               <th className="px-4 py-3 font-medium">Members</th>
               <th className="px-4 py-3 font-medium">Keys</th>
+              <th className="px-4 py-3 font-medium">Models</th>
               <th className="px-4 py-3 font-medium">Created</th>
               <th className="px-4 py-3 font-medium text-right">Actions</th>
             </tr>
@@ -277,13 +296,13 @@ export default function Teams() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
                   Loading…
                 </td>
               </tr>
             ) : teams.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
                   No teams yet.
                 </td>
               </tr>
@@ -299,6 +318,19 @@ export default function Teams() {
                   </td>
                   <td className="px-4 py-3 text-slate-300">{t.member_count}</td>
                   <td className="px-4 py-3 text-slate-300">{t.key_count}</td>
+                  <td className="px-4 py-3 text-slate-300">
+                    {t.model_allowlist && t.model_allowlist.length > 0 ? (
+                      <span
+                        title={t.model_allowlist.join(", ")}
+                        className="text-indigo-300"
+                      >
+                        {t.model_allowlist.length} model
+                        {t.model_allowlist.length === 1 ? "" : "s"}
+                      </span>
+                    ) : (
+                      <span className="text-slate-500">All</span>
+                    )}
+                  </td>
                   <td className="px-4 py-3 text-slate-400">
                     {formatDate(t.created_at)}
                   </td>
