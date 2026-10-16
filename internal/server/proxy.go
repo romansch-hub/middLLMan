@@ -144,11 +144,14 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 
 	// 3b2. Model allowlist (v2): the key's list wins over its team's; NULL
 	// (no list anywhere) allows every model. The model name also feeds the
-	// catalog's observed-model registry.
-	if model := extractModelName(reqBody); model != "" {
+	// catalog's observed-model registry, the audit row, and per-model usage
+	// attribution (v3 inventory).
+	model := extractModelName(reqBody)
+	if model != "" {
 		if s.models != nil {
 			s.models.observe(upstreamID, model)
 		}
+		audit.model = model
 		allowlist := keyAllowlist
 		if len(allowlist) == 0 {
 			allowlist = teamAllowlist
@@ -255,7 +258,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 
 	if dispatcher.bypass {
 		// Queue bypass: forward directly (rate limits still applied above).
-		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope, gr)
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope, model, gr)
 		return
 	}
 
@@ -272,7 +275,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	proxyForward := func(q *queuedRequest) {
 		w.Header().Set("X-middLLMan-Queue-Position", fmt.Sprintf("%d", dispatcher.position(q)))
 		w.Header().Set("X-middLLMan-Weight", fmt.Sprintf("%.4f", weight))
-		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope, gr)
+		s.forwardToUpstream(w, r, baseURL, apiKey, keyID, ownerType, ownerID, upstreamID, reqBody, chargeScope, model, gr)
 	}
 
 	queued, err := dispatcher.enqueue(r.Context(), weight, ownerType, ownerID, concScope, proxyForward)
@@ -339,7 +342,7 @@ type proxyGuardrails struct {
 // or by the QoS dispatcher. reqBody is the pre-read (and possibly masked)
 // request body; tpmScope is the rate-limit bucket the admission reserved
 // prompt tokens in ("" when no TPM limit applies).
-func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseURL, apiKey string, keyID int64, ownerType string, ownerID, upstreamID int64, reqBody []byte, tpmScope string, gr proxyGuardrails) {
+func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseURL, apiKey string, keyID int64, ownerType string, ownerID, upstreamID int64, reqBody []byte, tpmScope, model string, gr proxyGuardrails) {
 	// 4. Prompt-token estimate (from the pre-read body).
 	promptEstimate := estimatePromptTokens(reqBody)
 
@@ -414,7 +417,7 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 			if verdict == guardrails.VerdictBlock {
 				// The upstream generated the tokens, so they are metered; the
 				// client never sees the body.
-				s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, usage, gr.audit)
+				s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, model, usage, gr.audit)
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "blocked by guardrail policy (response)", "rules": kinds})
 				return
 			}
@@ -435,7 +438,7 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 			dstHeader.Set("Content-Length", strconv.Itoa(len(body)))
 		}
 		w.WriteHeader(resp.StatusCode)
-		s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, usage, gr.audit)
+		s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, model, usage, gr.audit)
 		w.Write(body)
 		return
 	}
@@ -478,7 +481,7 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 		flushCopyMetered(w, resp.Body, parser)
 		parser.flush()
 		usage := parser.result(promptEstimate)
-		s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, usage, gr.audit)
+		s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, model, usage, gr.audit)
 		return
 	}
 
@@ -517,17 +520,18 @@ func (s *Server) forwardToUpstream(w http.ResponseWriter, r *http.Request, baseU
 	// count even though the stream was not terminated).
 	gr.audit.addVerdict(masker.verdict, masker.matched)
 	usage := parser.result(promptEstimate)
-	s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, usage, gr.audit)
+	s.settleUsage(ctx, keyID, ownerType, ownerID, upstreamID, tpmScope, promptEstimate, model, usage, gr.audit)
 }
 
 // settleUsage stamps the audit row with the final token counts, records the
-// usage row, and corrects the TPM rate-limit window with the exact charge.
-func (s *Server) settleUsage(ctx context.Context, keyID int64, ownerType string, ownerID, upstreamID int64, tpmScope string, promptEstimate int64, usage Usage, audit *auditRecord) {
+// usage row (with the requested model, for per-model attribution), and
+// corrects the TPM rate-limit window with the exact charge.
+func (s *Server) settleUsage(ctx context.Context, keyID int64, ownerType string, ownerID, upstreamID int64, tpmScope string, promptEstimate int64, model string, usage Usage, audit *auditRecord) {
 	if audit != nil {
 		pt, ct := usage.PromptTokens, usage.CompletionTokens
 		audit.promptTokens, audit.completionTokens = &pt, &ct
 	}
-	recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, usage)
+	recordUsage(ctx, s.pool, keyID, ownerType, ownerID, upstreamID, model, usage)
 	s.ratelimits.adjustTokens(tpmScope, usage.Total()-promptEstimate, time.Now())
 }
 

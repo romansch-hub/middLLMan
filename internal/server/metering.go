@@ -23,14 +23,20 @@ func (u Usage) Total() int64 {
 }
 
 // recordUsage inserts a usage event into the database. Errors are logged but
-// not fatal — metering must never break the proxy.
-func recordUsage(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerType string, ownerID int64, upstreamID int64, usage Usage) {
+// not fatal — metering must never break the proxy. keyID 0 (or an empty
+// model) is stored as NULL: red-team runs (v3) meter against a pseudo-owner
+// with no virtual key, and old rows predate per-model attribution.
+func recordUsage(ctx context.Context, pool *pgxpool.Pool, keyID int64, ownerType string, ownerID int64, upstreamID int64, model string, usage Usage) {
+	var modelVal any
+	if model != "" {
+		modelVal = model
+	}
 	_, err := pool.Exec(ctx,
 		`INSERT INTO usage_events (virtual_key_id, owner_type, owner_id, upstream_server_id,
-		   prompt_tokens, completion_tokens, estimated)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		keyID, ownerType, ownerID, upstreamID,
-		usage.PromptTokens, usage.CompletionTokens, usage.Estimated,
+		   prompt_tokens, completion_tokens, estimated, model)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		nullableID(keyID), ownerType, ownerID, nullableID(upstreamID),
+		usage.PromptTokens, usage.CompletionTokens, usage.Estimated, modelVal,
 	)
 	if err != nil {
 		log.Printf("metering: failed to record usage: %v", err)

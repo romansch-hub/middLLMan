@@ -916,6 +916,7 @@ type auditRecord struct {
 	ownerID          int64
 	method           string
 	path             string
+	model            string
 	start            time.Time
 	verdict          guardrails.Verdict
 	matched          []string
@@ -952,13 +953,17 @@ func (a *auditRecord) write(ctx context.Context, pool *pgxpool.Pool) {
 		ownerType = a.ownerType
 		ownerID = nullableID(a.ownerID)
 	}
+	var model any
+	if a.model != "" {
+		model = a.model
+	}
 	_, err := pool.Exec(ctx,
 		`INSERT INTO audit_events
-		   (virtual_key_id, owner_type, owner_id, upstream_server_id, method, path, verdict, matched_rules, prompt_tokens, completion_tokens, latency_ms)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		   (virtual_key_id, owner_type, owner_id, upstream_server_id, method, path, verdict, matched_rules, prompt_tokens, completion_tokens, latency_ms, model)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 		nullableID(a.keyID), ownerType, ownerID, nullableID(a.upstreamID),
 		a.method, a.path, a.verdict.String(), matched,
-		a.promptTokens, a.completionTokens, latency)
+		a.promptTokens, a.completionTokens, latency, model)
 	if err != nil {
 		log.Printf("audit: write failed: %v", err)
 	}
@@ -998,6 +1003,7 @@ type auditEvent struct {
 	Verdict          string    `json:"verdict"`
 	Method           string    `json:"method"`
 	Path             string    `json:"path"`
+	Model            *string   `json:"model,omitempty"`
 	OwnerType        *string   `json:"owner_type"`
 	OwnerID          *int64    `json:"owner_id"`
 	OwnerName        string    `json:"owner_name,omitempty"`
@@ -1011,14 +1017,14 @@ type auditEvent struct {
 }
 
 const auditEventColumns = `id, virtual_key_id, owner_type, owner_id, upstream_server_id,
-	method, path, verdict, matched_rules, prompt_tokens, completion_tokens, latency_ms, created_at`
+	method, path, verdict, matched_rules, prompt_tokens, completion_tokens, latency_ms, created_at, model`
 
 func scanAuditEvent(row ruleScanner) (auditEvent, error) {
 	var e auditEvent
 	var ownerType *string
 	err := row.Scan(&e.ID, &e.VirtualKeyID, &ownerType, &e.OwnerID, &e.UpstreamServerID,
 		&e.Method, &e.Path, &e.Verdict, &e.MatchedRules,
-		&e.PromptTokens, &e.CompletionTokens, &e.LatencyMS, &e.CreatedAt)
+		&e.PromptTokens, &e.CompletionTokens, &e.LatencyMS, &e.CreatedAt, &e.Model)
 	if err != nil {
 		return e, err
 	}

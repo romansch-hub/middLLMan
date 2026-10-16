@@ -10,6 +10,9 @@ ALTER TABLE admins ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin'
 -- ── v3 M2: per-model usage attribution (inventory) ───────────────────
 ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS model TEXT;
 CREATE INDEX IF NOT EXISTS usage_events_model_idx ON usage_events (model, created_at);
+-- The attempted model on audit rows powers shadow-usage reporting (allowlist
+-- violations, blocked attempts). NULL on rows predating v3.
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS model TEXT;
 
 -- ── v3 M4: red teaming ───────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS redteam_runs (

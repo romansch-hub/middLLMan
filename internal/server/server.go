@@ -94,6 +94,10 @@ func NewServer(pool *pgxpool.Pool, cfg config.Config) *Server {
 	mux.Handle("POST /api/admin/admins/{id}/password", s.requireAdmin(s.requireAdminRole(http.HandlerFunc(s.setAdminPassword))))
 	mux.Handle("DELETE /api/admin/admins/{id}", s.requireAdmin(s.requireAdminRole(http.HandlerFunc(s.deleteAdmin))))
 
+	// v3 M2: AI inventory & shadow usage — feature `inventory`, read-only.
+	mux.Handle("GET /api/admin/inventory", s.requireAdmin(s.requireFeature("inventory", http.HandlerFunc(s.inventoryOverview))))
+	mux.Handle("GET /api/admin/inventory/shadow", s.requireAdmin(s.requireFeature("inventory", http.HandlerFunc(s.inventoryShadow))))
+
 	// Public / end-user endpoints.
 	mux.HandleFunc("GET /api/invitations/{token}", s.getInvitationInfo)
 	mux.HandleFunc("POST /api/invitations/{token}/redeem", s.redeemInvitation)
