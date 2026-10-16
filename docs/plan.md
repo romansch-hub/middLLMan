@@ -137,7 +137,7 @@ licenses per customer:
   creation (a team is required); enterprise allows both.
 - Invitations stay team-based in OSS. Enterprise adds personal invites and
   SSO-provisioned users (no invite needed).
-- New tables when implementing SSO (migration 000002): `oidc_settings`
+- New tables when implementing SSO (migration 000003_oidc.sql): `oidc_settings`
   (singular config row) and `team_group_mappings` (Entra group ID → team ID).
 
 ## QoS and budgets (the differentiator)
@@ -216,16 +216,18 @@ usage_ratio = tokens consumed this period / budget
 - QoS dashboard: consumption vs budget per owner, current weights, queue
   depth and in-flight per upstream.
 
-### Data model additions (migration 000003)
+### Data model additions (migrations 000004 + 000005)
 
-- `usage_events`: id, virtual_key_id, owner_type ('team'|'user'), owner_id,
-  upstream_server_id, prompt_tokens, completion_tokens, estimated (bool),
-  created_at — indexed on (owner_type, owner_id, created_at)
-- `budgets`: id, UNIQUE(owner_type, owner_id), tokens_limit, period
-  ('monthly'|'daily'), hard_cap_tokens (nullable), priority_multiplier
-  (default 1), created_at
-- `upstream_servers` gains `max_concurrent_requests` (default 0 = unlimited),
-  `queue_bypass` (default false), `max_queue_wait_seconds` (nullable)
+- `usage_events` (000004_usage_events.sql): id, virtual_key_id, owner_type
+  ('team'|'user'), owner_id, upstream_server_id, prompt_tokens,
+  completion_tokens, estimated (bool), created_at — indexed on
+  (owner_type, owner_id, created_at)
+- `budgets` (000005_budgets_qos.sql): id, UNIQUE(owner_type, owner_id),
+  tokens_limit, period ('monthly'|'daily'), hard_cap_tokens (nullable),
+  priority_multiplier (default 1), created_at
+- `upstream_servers` gains (000005_budgets_qos.sql):
+  `max_concurrent_requests` (default 0 = unlimited), `queue_bypass`
+  (default false), `max_queue_wait_seconds` (nullable)
 
 Consumption for the current period is computed lazily
 (`SUM(usage_events) WHERE owner AND created_at >= period_start`) — no
@@ -352,11 +354,11 @@ Client-facing QoS semantics:
 6. Proxy pass-through with streaming
 7. Licensing core: `internal/license` (Ed25519 verify, status), `cmd/licensor` issue tool, `MLLM_LICENSE` / `MLLM_LICENSE_FILE`, gate middleware, admin license-status endpoint
 8. Enterprise: personal (user-specific) virtual keys behind the license gate
-9. Enterprise: Entra ID SSO — OIDC login, JIT user provisioning, group-to-team mapping (migration 000002)
+9. Enterprise: Entra ID SSO — OIDC login, JIT user provisioning, group-to-team mapping (migration 000003_oidc.sql)
 10. Polish + Dockerfile + README — LICENSE (Apache-2.0) and NOTICE are already in place
-11. Token metering: usage_events (migration 000003), streaming-aware token counting, attribution to key owner
-12. Budgets: budgets table, admin CRUD + UI, consumption views, optional hard cap with 429 + Retry-After
-13. QoS dispatcher: per-upstream priority queues, max-concurrent, fair-share weights with aging, queue headers, QoS dashboard
+11. Token metering: usage_events (migration 000004_usage_events.sql), streaming-aware token counting, attribution to key owner
+12. Budgets: budgets table, admin CRUD + UI, consumption views, optional hard cap with 429 + Retry-After (migration 000005_budgets_qos.sql)
+13. QoS dispatcher: per-upstream priority queues, max-concurrent, fair-share weights with aging, queue headers, QoS dashboard (upstream QoS settings columns in migration 000005_budgets_qos.sql)
 
 ## Non-goals for v1
 
