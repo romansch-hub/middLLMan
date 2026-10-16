@@ -61,13 +61,13 @@ queue path (both were latent in v1's dispatcher).
 ## Milestone B — Per-key rate limiting: "how fast" next to "how much" (v1.x, OSS)
 
 Closes the deliberate v1 gap. Budgets answer "how much"; these answer "how
-fast" and "how many at once". B1 shipped 2026-10-16; B2/B3 pending.
+fast" and "how many at once". B1–B3 shipped 2026-10-16.
 
 | # | Improvement | Industry reference | Where | Effort |
 |---|---|---|---|---|
 | B1 | **Per-key TPM/RPM buckets — TPM primary, RPM secondary (see Decisions).** Sliding-window tokens-per-minute as the main limiter (tokens = GPU work) and requests-per-minute as an anti-flood guard (requests = overhead). Reject with 429 + `Retry-After` + `X-RateLimit-*`. Admission uses token estimates; exact tokens charged post-response. Key first, team fallback | LiteLLM `rpm_limit`/`tpm_limit` + ITPM/OTPM; Portkey per-minute token limits; Higress `ai-token-rate-limit`; Kong AI Rate Limiting Advanced; QoS rec 2 | `internal/server/ratelimit.go` (in-memory sliding-window limiter; admission reserves the prompt estimate, the exact charge lands post-response via `adjustTokens`), admission check in `proxy.go` before the hard cap (request-body read moved ahead of admission — the same move v2 milestone 6 planned), `rpm_limit`/`tpm_limit` columns on keys/teams via migration `000007_qos_parity.sql`, API fields on Keys/Teams, form fields on the Keys/Teams pages | M |
-| B2 | **Per-key concurrency caps** (`max_parallel_requests` analog): count in-flight requests per owner in the dispatcher; over cap → 429 + `Retry-After` | LiteLLM `max_parallel_requests`; QoS rec 4 | `internal/server/qos.go` (in-flight map by owner), `proxy.go` admission | M |
-| B3 | **Per-key budgets with team fallback.** `budgets.owner_type` gains `'key'`; key row wins over the team row (mirror of the v2 policy scope precedence) | LiteLLM per-key `max_budget`; Bifrost per-virtual-key budgets; QoS rec 5 | `internal/server/budgets.go`, `qos.go` `getBudget`, migration `000007_qos_parity.sql` (alters the `budgets.owner_type` CHECK to add `'key'`; the same migration carries the B1 limit settings and D1 `shadow` columns), UI field on Keys | M |
+| B2 | **Per-key concurrency caps** (`max_parallel_requests` analog): count in-flight requests per owner in the dispatcher; over cap → 429 + `Retry-After` + `X-RateLimit-*`. **Shipped 2026-10-16.** `max_parallel_requests` on keys/teams (NULL = no cap; key wins, team fallback via the shared `resolveScopedLimit`). The dispatcher counts dispatched requests per scope (`inFlightByScope`, incremented at pop, released after delivery or pop-time eviction); the proxy checks the cap at admission, before the hard cap and the queue. Known approximation: the cap counts executing requests only — a burst admitted while the cap is momentarily free may queue and later run concurrently, so the effective ceiling is cap + queue depth at admission time. The queued path only: `queue_bypass` forwards directly and is not counted | LiteLLM `max_parallel_requests`; QoS rec 4 | `internal/server/qos.go` (`scope` on `queuedRequest`, `inFlightByScope`, `countSlot`/`releaseSlot`, `inFlightForScope`), `ratelimit.go` `resolveScopedLimit`, `proxy.go` admission (3d/3e), `max_parallel_requests` columns in migration `000007_qos_parity.sql`, API fields + form fields on Keys/Teams | M |
+| B3 | **Per-key budgets with team fallback.** `budgets.owner_type` gains `'key'`; key row wins over the team row (mirror of the v2 policy scope precedence). **Shipped 2026-10-16.** `resolveBudget` resolves key-first/team-fallback; `checkHardCap` and `computeOwnerWeight` take the key ID; key consumption reads `usage_events` via `virtual_key_id` (indexed — `usage_events.owner_type` unchanged). `tokens_limit = 0` is now valid and means **unlimited**: the row exists to carry the priority tier (E3). Budgets page accepts a "Virtual key" owner type and shows key-scope rows with the key's label | LiteLLM per-key `max_budget`; Bifrost per-virtual-key budgets; QoS rec 5 | `internal/server/budgets.go` (owner_type `'key'`, `shadow` in create/upsert, key name join in `listBudgets`), `qos.go` `resolveBudget`/`getConsumption`/`checkHardCap`/`computeOwnerWeight`, migration `000007_qos_parity.sql` (alters the `budgets.owner_type` CHECK to add `'key'`; the same migration carries the B1/B2 limit settings and D1 `shadow` columns), UI on the Budgets page | M |
 
 ## Milestone C — v2 guardrails deltas (OSS; folds into the v2 milestone list)
 
@@ -90,7 +90,7 @@ Pangea recipes direction; guardrails doc implication 9) and NER-based PII
 
 | # | Improvement | Industry reference | Where | Effort |
 |---|---|---|---|---|
-| D1 | **`shadow` flag on budgets and rate limits**: evaluate, log the would-be verdict (audit/usage view), allow the request | Agent Router QuotaPolicy shadow mode; QoS rec 8 | `internal/server/budgets.go`, new `ratelimit.go`, `proxy.go` log-and-allow path; `shadow` columns in migration `000007_qos_parity.sql` | M |
+| D1 | **`shadow` flag on budgets and rate limits**: evaluate, log the would-be verdict (audit/usage view), allow the request. **Shipped 2026-10-16 (log-based).** `shadow` on the budget row and `rate_limit_shadow` on keys/teams (OR across levels: key or team enabling it shadows the key). The proxy evaluates the verdict as usual, then logs `qos: shadow … verdict` and allows the request — for rate limits, the concurrency cap (rides `rate_limit_shadow`), and the hard cap. Admitted requests still meter normally; would-be-rejected requests consume no limiter budget. Shadow verdicts go to the server log only — surfacing them in Usage & QoS is deferred to the v2 `audit_events` table | Agent Router QuotaPolicy shadow mode; QoS rec 8 | `internal/server/budgets.go` (`shadow` field + create/upsert), `proxy.go` log-and-allow paths (3c/3e/3f), `rate_limit_shadow` columns in migration `000007_qos_parity.sql`, shadow toggles on the Keys/Teams/Budgets forms | M |
 
 ## Milestone E — Enterprise QoS differentiators (v3 gates)
 
@@ -100,7 +100,7 @@ Pre-staged so Milestones A–D build toward them, but license-gated.
 |---|---|---|---|---|
 | E1 | **Reserved minimum share per owner** — a floor whales cannot crowd out; a reservation term in `computeWeight` alongside fair-share decay | SLURM QOS/partition shares; QoS rec 9 | `qos_reservations` | L |
 | E2 | **Upstream-spend budget** — per-upstream (optionally per-model) token budget for what the *platform* may spend; distinct from per-tenant budgets | Agent Router QuotaPolicy; QoS rec 10 | `upstream_budgets` | M |
-| E3 | **Priority-tier management** — admin assigns a named tier at team creation (**OSS**; writes `priority_multiplier` on the team's budget row). Enterprise adds custom tier definitions, reserved slots, and tier-change audit. Definitions and semantics below | Portkey/Kong pricing tiers; SLURM QOS | `tier_management` (custom tiers, reserved slots, audit — assignment itself is OSS) | M |
+| E3 | **Priority-tier management** — admin assigns a named tier at team creation (**OSS**; writes `priority_multiplier` on the team's budget row). Enterprise adds custom tier definitions, reserved slots, and tier-change audit. Definitions and semantics below. **OSS assignment shipped 2026-10-16**: the Teams form's tier select (critical ×10 / high ×2 / normal ×1 / low ×0.5) upserts `priority_multiplier` on the team's budget row with `tokens_limit = 0` (unlimited — the row carries only the tier); `computeOwnerWeight` applies the multiplier to full priority for unlimited rows. Editing a team with a custom multiplier (set via Budgets) preserves it | Portkey/Kong pricing tiers; SLURM QOS | `tier_management` (custom tiers, reserved slots, audit — assignment itself is OSS) | M |
 
 ### Priority tier definitions (E3)
 
@@ -129,7 +129,12 @@ Semantics (decided 2026-10-15 with the product owner):
 Storage: the tier is the `priority_multiplier` on the team's budget row — no
 schema change. Keys inherit their team's tier; a per-key override rides B3.
 The UI surface is the tier select on the Teams form (see
-`docs/plan-ui.md`).
+`docs/plan-ui.md`). **Shipped 2026-10-16 (OSS half)**: `createTeam`/`updateTeam`
+accept `priority_tier` and upsert the multiplier via `applyTeamTier`
+(`teams.go`); the Teams API reports `priority_tier`/`priority_multiplier`
+(read back through the budget row, so a custom multiplier shows as `""`/custom).
+The gated half (custom tier definitions, reserved slots, tier-change audit)
+remains v3.
 
 License flags follow the `docs/plan-v3-enterprise.md` convention
 (`cmd/licensor` already issues arbitrary feature lists). Migration numbering:
@@ -141,15 +146,15 @@ v2 guardrails = `000006_guardrails.sql`, this plan's B/D migration =
 
 | Industry convention | Who establishes it | middLLMan today | Action |
 |---|---|---|---|
-| Budgets/quotas per key | LiteLLM, Bifrost, Portkey | Per team/user (`budgets.go`) | B3 adds per-key with team fallback |
-| RPM/TPM token limits | LiteLLM, Portkey, Higress, Kong | None (v1 non-goal) | B1 |
-| Concurrency caps per key | LiteLLM `max_parallel_requests` | None (only per-upstream `max_concurrent_requests`) | B2 |
-| 429 + `Retry-After` rejection | LiteLLM, Kong, Cloudflare | Hard cap only (`proxy.go:83`) | A2 extends to all rejections |
-| `X-RateLimit-*` headers | Kong | None | A2, B1 |
+| Budgets/quotas per key | LiteLLM, Bifrost, Portkey | Per team/user/key — key budget wins, team fallback (B3, shipped) | — |
+| RPM/TPM token limits | LiteLLM, Portkey, Higress, Kong | Per key/team, key first + team fallback, sliding window (B1, shipped) | — |
+| Concurrency caps per key | LiteLLM `max_parallel_requests` | Per key/team `max_parallel_requests`, in-flight counting at admission (B2, shipped) | — |
+| 429 + `Retry-After` rejection | LiteLLM, Kong, Cloudflare | All rejection sites (A2, shipped) | — |
+| `X-RateLimit-*` headers | Kong | On every 429 (A2/B1/B2, shipped) | — |
 | Queue-instead-of-reject | Kong throttling "waiting room" | Fair-share queue (stronger: weighted, not just delayed) | Keep; A1 makes it actually fair; A3 makes it visible |
-| SLURM-style fair-share (deprioritize, never exclude) | SLURM multifactor priority | `computeWeight` — but aging inert | A1 (the differentiator, fixed) |
-| Shadow mode for policy rollout | Agent Router QuotaPolicy | None | D1 |
-| Reserved minimums / tiers | SLURM QOS; Portkey/Kong pricing tiers | `priority_multiplier` field exists; named tiers land with E3 (assignment OSS, definitions above) | E3, E1 |
+| SLURM-style fair-share (deprioritize, never exclude) | SLURM multifactor priority | `computeWeight` with live aging (A1, shipped) | — |
+| Shadow mode for policy rollout | Agent Router QuotaPolicy | `shadow` on budgets + `rate_limit_shadow` on keys/teams, log-based (D1, shipped) | Usage & QoS surfacing deferred to v2 `audit_events` |
+| Reserved minimums / tiers | SLURM QOS; Portkey/Kong pricing tiers | Built-in tier assignment shipped (Teams form → `priority_multiplier` on the team's budget row); reserved slots + custom tier definitions gated | E3 (gated half), E1 |
 | Platform-side upstream-spend budget | Agent Router QuotaPolicy | None | E2 |
 | Toxicity guardrail | Every guardrail vendor | Rule set omits it | C1 |
 | In-process, no-sidecar guardrails | middLLMan v2 plan (validated by market) | Planned | C3 (as scoped) |
@@ -158,16 +163,19 @@ v2 guardrails = `000006_guardrails.sql`, this plan's B/D migration =
 
 ```
 A1 (aging fix) → A2 (rejection semantics) → A3 (per-owner visibility)
-  → A4 (ghost eviction) → A5 (timeout scope)
+  → A4 (ghost eviction) → A5 (timeout scope)     [shipped 2026-10-15/16]
   → B1 (RPM/TPM) → B2 (concurrency) → B3 (per-key budgets)
-  → D1 (shadow mode)          [v1.x line, all OSS]
+  → D1 (shadow mode)                              [shipped 2026-10-16, all OSS]
+  → E3 OSS half (tier select on Teams)            [shipped 2026-10-16]
 C1–C3                        [folds into the v2 guardrails milestones]
-E1–E3                        [v3 enterprise gates, built after v2]
+E1–E3 (gated halves)          [v3 enterprise gates, built after v2]
 ```
 
 A1–A5 make the queue correct and observable before new
 limiters land on top of it. B1–B3 are the "per-key QoS" bundle — one
 migration (`000007_qos_parity.sql`), one admission-check site, one UI pass.
+D1 rides the same machinery; E3's OSS half (tier assignment) reuses the
+budget row's existing `priority_multiplier` column.
 D1 rides the same policy machinery. E-items are deliberately last: they depend on the per-key model
 (B3) and the fixed weight function (A1).
 
@@ -215,9 +223,11 @@ D1 rides the same policy machinery. E-items are deliberately last: they depend o
    + exact-charge — which required moving the request-body read ahead of the
    admission check (the same move v2 milestone 6 planned), so the estimate
    costs nothing. Revisit if estimates prove too coarse in practice.
-2. **Per-team aggregate limits**: should a team's *sum* across keys also be
-   capped (LiteLLM does team-level too)? Recommendation: yes, as a fallback
-   row (B1/B3 mechanism already supports it); decide UI surface later.
+2. **Per-team aggregate limits** (resolved 2026-10-16): yes — team-level
+   RPM/TPM (B1), `max_parallel_requests` (B2), and budgets (B3) are the
+   fallback when a key has no own setting, shared across the team's keys.
+   UI surface: the RPM/TPM/max-parallel fields and tier select on the Teams
+   form; team budget rows on the Budgets page.
 3. **Queue-timeout status**: resolved to 503 + `Retry-After` (Decisions);
    flag if any client SDK in the wild expects 429 there.
 4. **Reserved-minimum semantics** (E1): reservation as a share of

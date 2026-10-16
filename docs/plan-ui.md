@@ -26,8 +26,8 @@ Overview
 Providers        + risk score & quarantine (v2) · upstream-spend budget (v2.5 E2, inline-gated)
 Teams            + model allowlist (v2) · priority tier select (v2.5 E3 — OSS; admin assigns at creation)
 Keys             + model allowlist (v2) · per-key LimitsEditor (v2.5 B1–B3)
-Budgets          + key-scope rows (B3) · shadow toggle (D1)
-Usage & QoS      + per-owner section (A3, shipped) · shadow indicators (D1) · owner drill-down (optional)
+Budgets          + key-scope rows (B3, shipped) · shadow toggle + Shadow badge (D1, shipped)
+Usage & QoS      + per-owner section (A3, shipped) · shadow indicators (D1 — deferred to v2 audit_events) · owner drill-down (optional)
 Security (v2)    Overview · Policies · Audit · Catalog
 Enterprise (v3)  Inventory · Posture · Red team · Intent · Alerts · Compliance   [EnterpriseGate per page]
 Settings         Invitations · SSO · License · Admins (RBAC, v3)
@@ -39,10 +39,11 @@ Settings         Invitations · SSO · License · Admins (RBAC, v3)
 |---|---|---|---|
 | v2.5 A3 | Per-owner queue visibility | Usage & QoS card section | OSS — shipped |
 | v2.5 B1 (shipped) | Per-key TPM/RPM | Optional RPM/TPM fields on the Keys and Teams forms | OSS |
-| v2.5 B2–B3 | Concurrency caps, per-key budgets | `LimitsEditor` rework on Keys / Teams / Budgets | OSS |
+| v2.5 B2 (shipped) | Concurrency caps | Optional "Max parallel requests" field on the Keys and Teams forms | OSS |
+| v2.5 B3 (shipped) | Per-key budgets | "Virtual key" owner type on the Budgets form + key-scope rows in the table | OSS |
 | v2.5 C1 | Toxicity rule type | Policy rule form, via kinds catalog | OSS |
-| v2.5 D1 | Shadow mode on budgets/limits | Toggle + `ShadowBadge` on editors; would-be rejections in Usage & QoS | OSS |
-| v2.5 E3 | Priority tier assignment | Tier select on the Teams form + tier column (built-in tiers) | OSS |
+| v2.5 D1 (shipped) | Shadow mode on budgets/limits | Shadow toggles on the Keys / Teams / Budgets forms + `ShadowBadge` on Budgets rows; verdicts logged server-side (Usage & QoS surfacing deferred to v2 `audit_events`) | OSS |
+| v2.5 E3 (shipped) | Priority tier assignment | Tier select on the Teams form (create + edit) + Tier column in the table (built-in tiers) | OSS |
 | v2.5 E1–E3 | Reserved minimums, upstream-spend budget, tier management (custom tiers, reserved slots, audit) | Inline-gated fields: LimitsEditor (reservation), Providers (spend budget), tier management on Teams | `qos_reservations`, `upstream_budgets`, `tier_management` |
 | v2 | Guardrails, audit log, model catalog, upstream risk/quarantine, model allowlists | New Security section (4 pages) + fields on Providers / Keys / Teams | OSS |
 | v3 | Inventory, posture, red team, NL policies, intent, alerts, compliance, RBAC | Enterprise nav group (8 pages) + Admins under Settings | Per-feature flags; upsell in OSS |
@@ -62,9 +63,15 @@ tier definitions are gated).
   TPM/RPM (B1), max parallel requests (B2), scope selector key/team with
   fallback display (B3), shadow toggle (D1), priority tier select (E3 — OSS
   for built-in tiers, inline-gated for custom definitions), reservation (E1,
-  inline-gated). One component, three pages.
-- **`ShadowBadge`** — "Shadow" pill on any budget/limit in shadow mode;
-  would-be rejections surface in Usage & QoS.
+  inline-gated). One component, three pages. **Shipped state (2026-10-16)**:
+  the fields live on the existing Keys / Teams / Budgets forms (max parallel +
+  shadow on Keys/Teams; tier select + Tier column on Teams; key owner type +
+  shadow on Budgets). Consolidating them into one shared `LimitsEditor` is
+  future polish, not a correctness gap.
+- **`ShadowBadge`** — "Shadow" pill on any budget/limit in shadow mode
+  (shipped on the Budgets table). Would-be rejections are logged server-side
+  for now; surfacing them in Usage & QoS waits for the v2 `audit_events`
+  table.
 - **`RuleKindPicker`** — populated from the kinds catalog endpoint, so new
   rule types (toxicity, C1) appear without UI changes.
 - **`OwnerCell`** — owner names link to filtered Audit / Usage views
@@ -95,12 +102,14 @@ UI lands with each milestone — no big-bang pass:
 
 1. **v2.5 A** — done (A3 per-owner section shipped with milestone A).
 2. **v2.5 B1** — done (RPM/TPM fields shipped on the Keys and Teams forms).
-3. **v2.5 B2/B3** — `LimitsEditor` rework of Keys / Teams / Budgets.
-4. **v2 first UI milestone** — Security nav section + four pages; the nav
+3. **v2.5 B2/B3** — done (max parallel on Keys/Teams; key-scope rows + shadow
+   on Budgets). The unified `LimitsEditor` consolidation remains future polish.
+4. **v2.5 E3 (OSS)** — done (tier select on the Teams form + Tier column).
+5. **v2.5 D** — done (shadow toggles on Keys / Teams / Budgets, log-based).
+6. **v2 first UI milestone** — Security nav section + four pages; the nav
    restructure happens here, once.
-5. **v2.5 C** — free (kinds catalog drives the rule form).
-6. **v2.5 D** — shadow toggles on the same editors.
-7. **v3 milestone 1** — `EnterpriseGate` + Admins/RBAC page; every later v3
+7. **v2.5 C** — free (kinds catalog drives the rule form).
+8. **v3 milestone 1** — `EnterpriseGate` + Admins/RBAC page; every later v3
    page inherits the gating for free.
 
 ## Open questions
@@ -108,8 +117,7 @@ UI lands with each milestone — no big-bang pass:
 1. **Owner drill-down depth**: aggregate per-owner (shipped) vs a
    request-level filtered view per owner. Recommendation: aggregate first,
    add drill-down only on demand.
-2. **Tier select placement**: a select on the team create/edit form (the
-   proposal under discussion) vs a priority column on the Teams table.
-   Recommendation: both — select in the form, column in the table.
+2. **Tier select placement** (resolved 2026-10-16): both — select in the
+   team create/edit form, Tier column in the table.
 3. **License page**: a Settings page (proposed) vs banner-only. Recommendation:
    Settings page plus a global grace-period banner.
