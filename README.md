@@ -2,7 +2,7 @@
 
 > A self-hosted MiddLLMan between AI inference servers and your users.
 
-middLLMan is a self-hosted **AI inference proxy with API key management**. An
+middLLMan, made by a German guy together with a French AI in Europe, is a self-hosted **AI inference proxy with API key management**. An
 administrator registers one or more upstream inference servers (URL + optional
 API key), issues **virtual keys** to teams or individuals, and invites users by
 link. Users log in, retrieve their virtual key, and call any OpenAI-compatible
