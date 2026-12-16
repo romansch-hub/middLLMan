@@ -1,4 +1,5 @@
 # middLLMan
+<img width="915" height="686" alt="image" src="https://github.com/user-attachments/assets/4f03608b-aecd-4e60-bd84-c5aa113bde4a" />
 
 > A self-hosted MiddLLMan between AI inference servers and your users.
 
